@@ -52,6 +52,10 @@ pub struct Resolver<E = NoDispatch, Err = (), Res = ()>
 
 
 impl<E, Err, Res> Resolver<E, Err, Res>
+where
+    E: 'static,
+    Err: 'static,
+    Res: 'static,
 {
     pub fn new() -> Self
     {
@@ -133,6 +137,10 @@ impl<E, Err, Res> Resolver<E, Err, Res>
 
 
 impl<E, Err, Res> Default for Resolver<E, Err, Res>
+where
+    E: 'static,
+    Err: 'static,
+    Res: 'static,
 {
     fn default() -> Self
     {

@@ -11,7 +11,7 @@ pub struct ConcurrentBuffer<T>
 }
 
 
-impl<T> ConcurrentBuffer<T>
+impl<T: Send + Sync + 'static> ConcurrentBuffer<T>
 {
     /// Creates a new concurrent buffer with a capacity of `capacity`.
     pub fn with_capacity(capacity: usize) -> Self
@@ -191,7 +191,7 @@ pub struct RingBuffer<T>
 }
 
 
-impl<T> RingBuffer<T>
+impl<T: Send + Sync + 'static> RingBuffer<T>
 {
     const MIN_SIZE: usize = 32;
 
@@ -281,7 +281,7 @@ impl<T> RingBuffer<T>
 }
 
 
-impl<T> Default for RingBuffer<T>
+impl<T: Send + Sync + 'static> Default for RingBuffer<T>
 {
     fn default() -> Self
     {

@@ -47,7 +47,9 @@ fn unguarded_write_drops()
 
     assert_eq!(1, drop_checker.check());
     keep.write(dummy.drops());
-    assert_eq!(0, drop_checker.check());
+
+    // The replaced value is reclaimed with a delay
+    assert_eq!(0, drop_checker.eventually(0));
 }
 
 
@@ -65,5 +67,7 @@ fn guarded_write_does_not_drop()
     assert_eq!(1, drop_checker.check());
     assert_eq!((), guard.can_access());
     drop(guard);
-    assert_eq!(0, drop_checker.check());
+
+    // The keep's own reference to the replaced value is released with a delay
+    assert_eq!(0, drop_checker.eventually(0));
 }

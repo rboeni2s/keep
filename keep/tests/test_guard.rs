@@ -5,7 +5,7 @@ use std::thread;
 
 use crate::helper::Drops;
 use helper::DropChecker;
-use keep::{guard::Guard, heap::Heap};
+use keep::guard::Guard;
 
 
 #[test]
@@ -43,20 +43,6 @@ fn guard_t_from_box_t()
 {
     let drop_checker = DropChecker::new();
     let drops = Box::new(drop_checker.drops());
-    let guard = Guard::<Drops>::new(drops);
-
-    assert_eq!((), guard.can_access());
-    assert_eq!(1, drop_checker.check());
-    drop(guard);
-    assert_eq!(0, drop_checker.check());
-}
-
-
-#[test]
-fn guard_t_from_heap_t()
-{
-    let drop_checker = DropChecker::new();
-    let drops = Heap::new(drop_checker.drops());
     let guard = Guard::<Drops>::new(drops);
 
     assert_eq!((), guard.can_access());

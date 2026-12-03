@@ -17,7 +17,8 @@ pub struct Table<Key, Val>
 
 impl<Key, Val> Table<Key, Val>
 where
-    Key: Eq,
+    Key: Eq + Send + Sync + 'static,
+    Val: Send + Sync + 'static,
 {
     pub fn new(size: usize) -> Self
     {
@@ -171,7 +172,8 @@ pub struct TableIter<Key, Val>
 
 impl<Key, Val> Iterator for TableIter<Key, Val>
 where
-    Key: Eq,
+    Key: Eq + Send + Sync + 'static,
+    Val: Send + Sync + 'static,
 {
     type Item = Guard<Val>;
 

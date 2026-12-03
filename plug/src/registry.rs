@@ -1,5 +1,5 @@
 use crate::dispatch::{LayerDispatch, NoDispatch};
-use keep::{Guard, heap::Heap};
+use keep::Guard;
 use plugmap::PlugMap;
 use std::any::TypeId;
 
@@ -7,9 +7,14 @@ use std::any::TypeId;
 pub type Layer<T> = Guard<Box<T>>;
 
 
+/// How layers are stored inside of the registry
+pub(crate) type DynLayer<E, Err, Res> =
+    Box<dyn LayerDispatch<E, Error = Err, Response = Res> + Send + Sync>;
+
+
 pub struct Registry<E = NoDispatch, Err = (), Res = ()>
 {
-    map: PlugMap<TypeId, Box<dyn LayerDispatch<E, Error = Err, Response = Res>>>,
+    map: PlugMap<TypeId, DynLayer<E, Err, Res>>,
 }
 
 
@@ -25,6 +30,10 @@ impl<E, Err, Res> Clone for Registry<E, Err, Res>
 
 
 impl<E, Err, Res> Registry<E, Err, Res>
+where
+    E: 'static,
+    Err: 'static,
+    Res: 'static,
 {
     pub fn new() -> Self
     {
@@ -35,11 +44,9 @@ impl<E, Err, Res> Registry<E, Err, Res>
 
     pub fn insert<T>(&self, layer: T)
     where
-        T: LayerDispatch<E, Error = Err, Response = Res> + 'static,
+        T: LayerDispatch<E, Error = Err, Response = Res> + Send + Sync + 'static,
     {
-        let layer: Heap<Box<dyn LayerDispatch<E, Error = Err, Response = Res>>> =
-            unsafe { Heap::from_ptr(Box::into_raw(Box::new(Box::new(layer)))) };
-
+        let layer: DynLayer<E, Err, Res> = Box::new(layer);
         self.map.insert(TypeId::of::<T>(), layer);
     }
 
@@ -47,11 +54,11 @@ impl<E, Err, Res> Registry<E, Err, Res>
     where
         T: LayerDispatch<E, Error = Err, Response = Res> + 'static,
     {
+        // TODO: This transmute relies on the memory layout of `Box<dyn ..>` and frees
+        //       the layer with a wrong layout if a `Layer<T>` outlives its registry entry.
+        //       Replace it with a proper downcast.
         self.map.get(&TypeId::of::<T>()).map(|f| unsafe {
-            std::mem::transmute::<
-                Guard<Box<dyn LayerDispatch<E, Error = Err, Response = Res>>>,
-                Guard<Box<T>>,
-            >(f)
+            std::mem::transmute::<Guard<DynLayer<E, Err, Res>>, Guard<Box<T>>>(f)
         })
     }
 
@@ -69,13 +76,10 @@ impl<E, Err, Res> Registry<E, Err, Res>
     /// boxed type of `layer`.
     pub unsafe fn insert_by(
         &self,
-        layer: Box<dyn LayerDispatch<E, Error = Err, Response = Res> + 'static>,
+        layer: DynLayer<E, Err, Res>,
         type_id: TypeId,
     )
     {
-        let layer: Heap<Box<dyn LayerDispatch<E, Error = Err, Response = Res>>> =
-            unsafe { Heap::from_ptr(Box::into_raw(Box::new(layer))) };
-
         self.map.insert(type_id, layer);
     }
 
@@ -94,6 +98,10 @@ impl<E, Err, Res> Registry<E, Err, Res>
 
 
 impl<E, Err, Resp> Default for Registry<E, Err, Resp>
+where
+    E: 'static,
+    Err: 'static,
+    Resp: 'static,
 {
     fn default() -> Self
     {

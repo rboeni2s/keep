@@ -1,22 +1,17 @@
 use crate::{
     dispatch::{LayerDispatch, NoDispatch},
-    registry::Registry,
+    registry::{DynLayer, Registry},
 };
 use keep::prelude::Guard;
 use std::any::TypeId;
 
 
-type ConstructorFn<E, Err, Res> = Box<
-    dyn Fn(
-            &Registry<E, Err, Res>,
-        ) -> Box<dyn LayerDispatch<E, Error = Err, Response = Res> + 'static>
-        + 'static,
->;
+type ConstructorFn<E, Err, Res> = Box<dyn Fn(&Registry<E, Err, Res>) -> DynLayer<E, Err, Res>>;
 
 
 pub trait ConstructLayer<E = NoDispatch, Err = (), Res = ()>
 where
-    Self: LayerDispatch<E, Error = Err, Response = Res> + Sized + 'static,
+    Self: LayerDispatch<E, Error = Err, Response = Res> + Send + Sync + Sized + 'static,
 {
     fn construct(reg: &Registry<E, Err, Res>) -> Self;
 
@@ -32,6 +27,10 @@ where
 pub unsafe trait ConstructLayerEx<E, Err, Res>: ConstructLayer<E, Err, Res>
 {
     fn ctx() -> LayerContext<E, Err, Res>
+    where
+        E: 'static,
+        Err: 'static,
+        Res: 'static,
     {
         LayerContext::new::<Self>()
     }
@@ -67,6 +66,10 @@ impl<E, Err, Res> Clone for LayerContext<E, Err, Res>
 
 
 impl<E, Err, Res> LayerContext<E, Err, Res>
+where
+    E: 'static,
+    Err: 'static,
+    Res: 'static,
 {
     pub fn new<T: ConstructLayer<E, Err, Res>>() -> Self
     {
@@ -86,7 +89,11 @@ impl<E, Err, Res> LayerContext<E, Err, Res>
             reg.insert_by((self.constructor)(reg), self.type_id);
         };
     }
+}
 
+
+impl<E, Err, Res> LayerContext<E, Err, Res>
+{
     pub(crate) fn deps(&self) -> &[Self]
     {
         &self.deps

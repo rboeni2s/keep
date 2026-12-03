@@ -1,194 +1,79 @@
 use std::{
     ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering, fence},
 };
 
 
-/// Wraps a non null pointer to a heap allocated `T` that is never dropped.
-pub struct Heap<T>(NonNull<T>);
-
-
-impl<T> Heap<T>
+/// A heap allocated `T` together with an atomic count of all of its owners.
+///
+/// This is the shared allocation behind every `Guard<T>`. It is an internal type:
+/// all reference counting goes through `Guard<T>` and `Keep<T>`.
+///
+/// `repr(C)` keeps `ref_count` at offset 0 and `data` right behind it for every `T`.
+/// plug's `Registry::get` currently relies on this layout.
+#[repr(C)]
+pub(crate) struct HeapRc<T>
 {
-    /// Creates a new Heap<T> from a pointer `ptr`
-    ///
-    /// # Safety
-    /// * `ptr` must point to a heap allocated `T`
-    /// * `ptr` must never be freed while a `Heap<T>` exists.
-    pub unsafe fn from_ptr(ptr: *mut T) -> Self
-    {
-        Heap(unsafe { NonNull::new_unchecked(ptr) })
-    }
-
-    /// Consumes `Heap<T>` and frees `T`
-    ///
-    /// # Safety
-    /// The specific `T` this `Heap<T>` was pointing to must never be accessed again after this call.
-    pub unsafe fn free(self)
-    {
-        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
-    }
-
-    /// Access the wrapped pointer
-    pub fn as_non_null(&self) -> NonNull<T>
-    {
-        self.0
-    }
-
-    /// Creates a `Heap<T>`
-    pub fn new(val: impl Into<Heap<T>>) -> Self
-    {
-        val.into()
-    }
-}
-
-
-impl<T> From<T> for Heap<T>
-{
-    fn from(value: T) -> Self
-    {
-        Heap::from(Box::new(value))
-    }
-}
-
-
-impl<T> From<Box<T>> for Heap<T>
-{
-    fn from(value: Box<T>) -> Self
-    {
-        // Box::into_raw is guaranteed to be not null
-        Heap(unsafe { NonNull::new_unchecked(Box::into_raw(value)) })
-    }
-}
-
-
-impl<T> std::ops::Deref for Heap<T>
-{
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target
-    {
-        unsafe { self.0.as_ref() }
-    }
-}
-
-
-impl<T> Eq for Heap<T> {}
-impl<T> PartialEq for Heap<T>
-{
-    fn eq(&self, other: &Self) -> bool
-    {
-        self.0 == other.0
-    }
-}
-
-
-impl<T> Copy for Heap<T> {}
-impl<T> Clone for Heap<T>
-{
-    fn clone(&self) -> Self
-    {
-        *self
-    }
-}
-
-
-// A Heap<T> is Send+Sync if T is Sync
-unsafe impl<T: Sync> Send for Heap<T> {}
-unsafe impl<T: Sync> Sync for Heap<T> {}
-
-
-/// Owns a heap allocated `T` while keeping track of a count of all of `T`'s accessors.
-pub struct HeapRc<T>
-{
-    data: Heap<T>,
     ref_count: AtomicUsize,
+    data: T,
 }
 
 
 impl<T> HeapRc<T>
 {
-    /// Creates a new `HeapRc<T>`
-    pub fn new(val: impl Into<HeapRc<T>>) -> Self
+    /// Moves `data` to the heap. The returned allocation has a reference count of 1.
+    pub(crate) fn alloc(data: T) -> NonNull<Self>
     {
-        val.into()
+        let boxed = Box::new(Self {
+            ref_count: AtomicUsize::new(1),
+            data,
+        });
+
+        NonNull::from(Box::leak(boxed))
     }
 
-    pub fn data(&self) -> &T
+    #[inline]
+    pub(crate) fn data(&self) -> &T
     {
         &self.data
     }
 
-    /// Increments the reference count
+    /// Increments the reference count of `ptr`.
     ///
     /// # Safety
-    /// The number of calls ti `inc()` and `dec()` must add up eventually.
-    pub unsafe fn inc(&self)
+    /// * `ptr` must point to a live `HeapRc<T>`, i.e. the caller must ensure that
+    ///   the reference count can not reach zero concurrently.
+    /// * Every call must eventually be matched by a call to [`HeapRc::dec`].
+    #[inline]
+    pub(crate) unsafe fn inc(ptr: NonNull<Self>)
     {
-        if self.ref_count.fetch_add(1, Ordering::Relaxed) >= isize::MAX as usize
+        // Relaxed is enough here, the caller already has access to the allocation (same as `Arc`).
+        let old = unsafe { ptr.as_ref() }
+            .ref_count
+            .fetch_add(1, Ordering::Relaxed);
+
+        if old >= isize::MAX as usize
         {
             std::process::abort();
         }
     }
 
-    /// Decrements the reference count
+    /// Decrements the reference count of `ptr` and frees it if this was the last reference.
     ///
     /// # Safety
-    /// The number of calls ti `inc()` and `dec()` must add up eventually.
-    pub unsafe fn dec(&self) -> usize
+    /// * `ptr` must point to a live `HeapRc<T>`.
+    /// * The caller must own one reference and must not use `ptr` after this call.
+    #[inline]
+    pub(crate) unsafe fn dec(ptr: NonNull<Self>)
     {
-        self.ref_count.fetch_sub(1, Ordering::Release)
-    }
-
-    /// Free its data and drops itself
-    ///
-    /// # Safety
-    /// Do not free while there are references to self and/or the data
-    pub unsafe fn free_unchecked(self)
-    {
-        unsafe { self.data.free() };
-    }
-}
-
-
-impl<T: Into<Heap<T>>> From<T> for HeapRc<T>
-{
-    fn from(value: T) -> Self
-    {
-        HeapRc {
-            data: value.into(),
-            ref_count: AtomicUsize::new(0),
+        if unsafe { ptr.as_ref() }
+            .ref_count
+            .fetch_sub(1, Ordering::Release)
+            == 1
+        {
+            // Synchronize with all previous decrements before dropping the data.
+            fence(Ordering::Acquire);
+            drop(unsafe { Box::from_raw(ptr.as_ptr()) });
         }
     }
 }
-
-
-impl<T> From<Box<T>> for HeapRc<T>
-where
-    Box<T>: Into<Heap<T>>,
-{
-    fn from(value: Box<T>) -> Self
-    {
-        HeapRc {
-            data: value.into(),
-            ref_count: AtomicUsize::new(0),
-        }
-    }
-}
-
-
-impl<T> From<Heap<T>> for HeapRc<T>
-{
-    fn from(value: Heap<T>) -> Self
-    {
-        HeapRc {
-            data: value,
-            ref_count: AtomicUsize::new(0),
-        }
-    }
-}
-
-
-// A HeapRc<T> is Send+Sync if T is Sync
-unsafe impl<T: Sync> Send for HeapRc<T> {}
-unsafe impl<T: Sync> Sync for HeapRc<T> {}

@@ -20,7 +20,8 @@ pub struct Resizer<Key, Val>
 
 impl<Key, Val> Resizer<Key, Val>
 where
-    Key: Eq,
+    Key: Eq + Send + Sync + 'static,
+    Val: Send + Sync + 'static,
 {
     pub fn new(stride: usize, old_table: Guard<Table<Key, Val>>) -> Self
     {
@@ -59,7 +60,7 @@ where
     {
         if !self.finished.swap(true, Ordering::SeqCst)
         {
-            old_table.swallow(&self.new_table);
+            old_table.write(self.new_table.read());
         }
     }
 

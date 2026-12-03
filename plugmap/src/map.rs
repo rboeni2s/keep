@@ -21,7 +21,8 @@ impl<Key, Val, S> PlugMap<Key, Val, S>
 
 impl<Key, Val, S> PlugMap<Key, Val, S>
 where
-    Key: Hash + Eq,
+    Key: Hash + Eq + Send + Sync + 'static,
+    Val: Send + Sync + 'static,
     S: BuildHasher,
 {
     /// Creates a new PlugMap with a capacity of `2^size` and a `BuildHasher` provided by the caller.
@@ -63,7 +64,8 @@ where
 
 impl<Key, Val> PlugMap<Key, Val, RandomState>
 where
-    Key: Hash + Eq,
+    Key: Hash + Eq + Send + Sync + 'static,
+    Val: Send + Sync + 'static,
 {
     pub fn new() -> Self
     {
@@ -88,7 +90,8 @@ where
 
 impl<Key, Val> Default for PlugMap<Key, Val, RandomState>
 where
-    Key: Hash + Eq,
+    Key: Hash + Eq + Send + Sync + 'static,
+    Val: Send + Sync + 'static,
 {
     fn default() -> Self
     {
@@ -99,7 +102,8 @@ where
 
 impl<Key, Val, S> IntoIterator for &PlugMap<Key, Val, S>
 where
-    Key: Eq,
+    Key: Eq + Send + Sync + 'static,
+    Val: Send + Sync + 'static,
 {
     type Item = Guard<Val>;
     type IntoIter = TableIter<Key, Val>;
@@ -117,7 +121,8 @@ where
 
 impl<Key, Val, S> IntoIterator for PlugMap<Key, Val, S>
 where
-    Key: Eq,
+    Key: Eq + Send + Sync + 'static,
+    Val: Send + Sync + 'static,
 {
     type Item = Guard<Val>;
     type IntoIter = TableIter<Key, Val>;

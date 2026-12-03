@@ -10,7 +10,8 @@ pub enum Entry<Key, Val>
 
 impl<Key, Val> Entry<Key, Val>
 where
-    Key: Eq,
+    Key: Eq + Send + Sync + 'static,
+    Val: Send + Sync + 'static,
 {
     pub fn search(&self, key: &Key) -> Option<Guard<Val>>
     {
@@ -63,7 +64,8 @@ pub struct EntryNode<Key, Val>
 
 impl<Key, Val> EntryNode<Key, Val>
 where
-    Key: Eq,
+    Key: Eq + Send + Sync + 'static,
+    Val: Send + Sync + 'static,
 {
     #[inline]
     pub fn value(&self) -> &Keep<Val>
@@ -113,7 +115,7 @@ where
     {
         if *self.key == *node.read().key
         {
-            let old = self.val.swallow(&node.read().val);
+            let old = self.val.swap(node.read().val.read());
             return Some(old);
         }
 

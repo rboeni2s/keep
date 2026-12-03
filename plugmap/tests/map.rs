@@ -18,8 +18,7 @@ use std::{
 };
 
 
-/// A value that tracks how many instances of it are alive
-/// and detects being accessed after it was dropped.
+/// Counts its live instances and detects being accessed after it was dropped.
 #[derive(Debug)]
 struct Tracked
 {
@@ -181,7 +180,7 @@ fn many_entries_grow_the_map()
         assert_eq!(i % 2 == 1, map.contains_key(&i), "key {i}");
     }
 
-    // The old implementation needed ~12s for 40.000 entries. Generous bound for debug builds.
+    // Generous bound for debug builds, the old implementation needed ~12s for 40.000 entries.
     assert!(
         start.elapsed() < Duration::from_secs(30),
         "map is too slow: {:?}",
@@ -250,7 +249,6 @@ fn drop_frees_everything()
         map.insert(i, Tracked::new(i, &live));
     }
 
-    // replaced and removed values
     for i in 0..5_000
     {
         map.insert(i, Tracked::new(i, &live));
@@ -262,9 +260,8 @@ fn drop_frees_everything()
 }
 
 
-/// Every thread works on its own key range (insert, update, remove) and checks that it always
-/// reads its own writes, while reader threads look up a set of keys that are never removed.
-/// The map grows several times during the test.
+/// Writers insert, update and remove their own key ranges and check their own writes, while
+/// readers look up keys that never change. The map grows several times meanwhile.
 #[test]
 fn concurrent_mixed_operations()
 {
@@ -276,7 +273,6 @@ fn concurrent_mixed_operations()
     let live = Arc::new(AtomicIsize::new(0));
     let map = PlugMap::new();
 
-    // Keys that are never removed or changed: readers must always find them, even while growing
     for k in 0..STABLE
     {
         map.insert(usize::MAX - k, Tracked::new(k, &live));
@@ -319,7 +315,6 @@ fn concurrent_mixed_operations()
                         model.insert(key, i);
                         assert_eq!(i, map.get(&key).unwrap().get());
 
-                        // update every third key
                         if i % 3 == 0
                         {
                             let old = map.insert(key, Tracked::new(i + 1, live));
@@ -327,7 +322,6 @@ fn concurrent_mixed_operations()
                             model.insert(key, i + 1);
                         }
 
-                        // remove every fifth key
                         if i % 5 == 0
                         {
                             let removed = map.remove(&key).expect("own key went missing");
@@ -348,7 +342,6 @@ fn concurrent_mixed_operations()
             .collect::<Vec<_>>()
     });
 
-    // Compare the final state with the merged models
     let expected = models.into_iter().flatten().collect::<HashMap<_, _>>();
     assert_eq!(expected.len() + STABLE, map.len());
 
@@ -369,8 +362,7 @@ fn concurrent_mixed_operations()
 }
 
 
-/// Several threads insert into the same key range concurrently:
-/// for every key exactly one insert must report "new".
+/// Exactly one of several concurrent inserts of the same key reports a new entry.
 #[test]
 fn concurrent_inserts_of_same_keys()
 {
@@ -404,7 +396,7 @@ fn concurrent_inserts_of_same_keys()
 }
 
 
-/// Iterating while other threads insert: stable entries must each be returned exactly once.
+/// Iterating while another thread inserts returns every stable entry exactly once.
 #[test]
 fn iteration_during_growth()
 {

@@ -2,12 +2,31 @@ use crate::heap::HeapRc;
 use std::{marker::PhantomData, mem::ManuallyDrop, ptr::NonNull};
 
 
-/// A reference counted handle to a heap allocated `T`.
+/// A reference counted handle to a heap allocated `T`, similar to [`Arc<T>`].
 ///
-/// `Guard<T>` behaves similar to `std::sync::Arc<T>`: cloning a guard is cheap and
-/// the value is dropped as soon as the last guard pointing to it is dropped.
-/// Guards are what `Keep<T>::read` hands out, and they keep the value alive
-/// even if the `Keep<T>` was written to or dropped in the meantime.
+/// Cloning a guard is cheap and the value is dropped when the last guard to it is dropped.
+/// [`Keep::read`] returns guards, and they keep the value alive even if the [`Keep<T>`]
+/// is written to or dropped afterwards.
+///
+/// Comparisons, hashing and formatting use the guarded value. [`Guard::ptr_eq`] compares
+/// the allocations.
+///
+/// # Examples
+///
+/// ```
+/// use keep::Guard;
+///
+/// let a = Guard::new(String::from("Gwen"));
+/// let b = a.clone();
+///
+/// assert!(a.ptr_eq(&b));
+/// assert_eq!(a, Guard::new(String::from("Gwen")));
+/// assert_eq!("Gwen", *b);
+/// ```
+///
+/// [`Arc<T>`]: std::sync::Arc
+/// [`Keep::read`]: crate::Keep::read
+/// [`Keep<T>`]: crate::Keep
 pub struct Guard<T>
 {
     ptr: NonNull<HeapRc<T>>,
@@ -17,26 +36,37 @@ pub struct Guard<T>
 
 impl<T> Guard<T>
 {
-    /// Creates a new `Guard<T>`
+    /// Creates a new guard to `val`.
     pub fn new(val: impl Into<Self>) -> Self
     {
         val.into()
     }
 
-    /// Returns true if `self` and `other` guard the same allocation (like `Arc::ptr_eq`).
+    /// Returns `true` if `self` and `other` guard the same allocation.
     ///
-    /// `==` on the other hand compares the guarded values.
+    /// `==` compares the guarded values instead.
     pub fn ptr_eq(&self, other: &Self) -> bool
     {
         self.ptr == other.ptr
     }
 
-    /// Creates a [`WeakGuard`] to the guarded value.
+    /// Creates a [`WeakGuard<T>`] to the guarded value.
     ///
-    /// A weak guard does not keep the value alive (see [`WeakGuard::upgrade`]).
+    /// # Examples
+    ///
+    /// ```
+    /// use keep::Guard;
+    ///
+    /// let guard = Guard::new(39);
+    /// let weak = guard.downgrade();
+    /// assert_eq!(Some(39), weak.upgrade().map(|g| *g));
+    ///
+    /// drop(guard);
+    /// assert!(weak.upgrade().is_none());
+    /// ```
     pub fn downgrade(&self) -> WeakGuard<T>
     {
-        // SAFETY: `self` holds a strong reference
+        // SAFETY: `self` holds a strong reference.
         unsafe { HeapRc::inc_weak(self.ptr) };
 
         WeakGuard {
@@ -45,11 +75,11 @@ impl<T> Guard<T>
         }
     }
 
-    /// Takes over one reference of `ptr`.
+    /// Creates a guard that takes over one strong reference of `ptr`.
     ///
     /// # Safety
-    /// `ptr` must point to a live `HeapRc<T>` and the caller must transfer
-    /// ownership of exactly one reference to the returned guard.
+    ///
+    /// `ptr` must point to a live `HeapRc<T>` and the caller must own the transferred reference.
     #[inline]
     pub(crate) unsafe fn from_raw(ptr: NonNull<HeapRc<T>>) -> Self
     {
@@ -59,11 +89,11 @@ impl<T> Guard<T>
         }
     }
 
-    /// Creates a new guard from `ptr` by adding a reference.
+    /// Creates a guard by adding a strong reference to `ptr`.
     ///
     /// # Safety
-    /// `ptr` must point to a live `HeapRc<T>` and its reference count must not
-    /// be able to reach zero during this call.
+    ///
+    /// `ptr` must point to a live `HeapRc<T>` whose strong count can not reach zero concurrently.
     #[inline]
     pub(crate) unsafe fn from_raw_inc(ptr: NonNull<HeapRc<T>>) -> Self
     {
@@ -73,16 +103,14 @@ impl<T> Guard<T>
         }
     }
 
-    /// Consumes the guard without decrementing the reference count.
-    ///
-    /// The returned pointer owns one reference that must eventually be
-    /// given back through [`Guard::from_raw`].
+    /// Consumes the guard and returns its pointer, which still owns the strong reference.
     #[inline]
     pub(crate) fn into_raw(self) -> NonNull<HeapRc<T>>
     {
         ManuallyDrop::new(self).ptr
     }
 
+    /// Returns the pointer without affecting the reference count.
     #[inline]
     pub(crate) fn as_raw(&self) -> NonNull<HeapRc<T>>
     {
@@ -95,7 +123,7 @@ impl<T> From<T> for Guard<T>
 {
     fn from(val: T) -> Self
     {
-        // SAFETY: `alloc` returns a fresh allocation with a reference count of 1
+        // SAFETY: `alloc` returns a fresh allocation with one strong reference.
         unsafe { Self::from_raw(HeapRc::alloc(val)) }
     }
 }
@@ -187,8 +215,6 @@ impl<T: std::fmt::Display> std::fmt::Display for Guard<T>
 }
 
 
-// Comparisons and hashing use the guarded values (same as `Arc<T>`), see `Guard::ptr_eq`.
-
 impl<T: PartialEq> PartialEq for Guard<T>
 {
     fn eq(&self, other: &Self) -> bool
@@ -228,17 +254,18 @@ impl<T: std::hash::Hash> std::hash::Hash for Guard<T>
 }
 
 
-// Same rules as `Arc<T>`: guards share `T` across threads (needs `Sync`)
-// and the last guard may drop `T` on any thread (needs `Send`).
+// Same rules as `Arc<T>`: `T` is shared between threads and may be dropped on any of them.
 unsafe impl<T: Send + Sync> Send for Guard<T> {}
 unsafe impl<T: Send + Sync> Sync for Guard<T> {}
 
 
-/// A weak handle to a value guarded by `Guard<T>` (like `std::sync::Weak<T>`).
+/// A weak handle to a value of a [`Guard<T>`], similar to [`Weak<T>`].
 ///
-/// A weak guard does not keep the value alive. It can be turned into a `Guard<T>`
-/// with [`WeakGuard::upgrade`] as long as at least one `Guard<T>` to the value exists.
-/// Useful to break reference cycles.
+/// A weak guard does not keep the value alive, which makes it useful to break reference cycles.
+/// [`WeakGuard::upgrade`] returns a guard as long as another guard to the value exists.
+/// Weak guards are created by [`Guard::downgrade`].
+///
+/// [`Weak<T>`]: std::sync::Weak
 pub struct WeakGuard<T>
 {
     ptr: NonNull<HeapRc<T>>,
@@ -248,15 +275,15 @@ pub struct WeakGuard<T>
 
 impl<T> WeakGuard<T>
 {
-    /// Returns a `Guard<T>` to the value, or `None` if the value was already dropped.
+    /// Returns a [`Guard<T>`] to the value, or `None` if the value was already dropped.
     pub fn upgrade(&self) -> Option<Guard<T>>
     {
-        // SAFETY: `self` holds a weak reference, so the allocation is alive.
-        // If `try_inc` succeeds, the new strong reference is owned by the returned guard.
+        // SAFETY: `self` holds a weak reference. A successful `try_inc` transfers the new
+        // strong reference to the guard.
         unsafe { HeapRc::try_inc(self.ptr).then(|| Guard::from_raw(self.ptr)) }
     }
 
-    /// Returns true if `self` and `other` point to the same allocation
+    /// Returns `true` if `self` and `other` point to the same allocation.
     pub fn ptr_eq(&self, other: &Self) -> bool
     {
         self.ptr == other.ptr
@@ -268,7 +295,7 @@ impl<T> Clone for WeakGuard<T>
 {
     fn clone(&self) -> Self
     {
-        // SAFETY: `self` holds a weak reference
+        // SAFETY: `self` holds a weak reference.
         unsafe { HeapRc::inc_weak(self.ptr) };
 
         Self {

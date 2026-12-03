@@ -6,41 +6,46 @@ use keep::{Guard, WeakGuard};
 use plugmap::PlugMap;
 use std::{
     any::{Any, TypeId, type_name},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 
-/// A handle to a layer stored in a registry
+/// A shared handle to a layer stored in a [`Registry`].
 pub type Layer<T> = Guard<T>;
 
 
-/// A type erased dispatch function bound to a specific layer
 type ErasedDispatch<E, Err, Res> = Box<dyn Fn(&E) -> Result<Res, Err> + Send + Sync>;
 
 
-/// A layer stored in the registry
 struct Entry<E, Err, Res>
 {
-    /// Always a `Layer<T>` where `T` is the type the entry is stored under
+    /// Always the `Layer<T>` of the type the entry is stored under.
     layer: Box<dyn Any + Send + Sync>,
-
-    /// `None` if the layer does not take part in dispatching
     dispatch: Option<ErasedDispatch<E, Err, Res>>,
-
-    /// Called when the layer is shut down
     shutdown: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 
-/// Stores one layer (service) per type.
+/// Stores one layer per type.
 ///
-/// * Layers are looked up by their type (`get::<T>()`, `require::<T>()`).
-/// * Layers can optionally receive events of type `E` through [`Registry::dispatch`].
-/// * Layers are shut down in the reverse order they were inserted in (see [`Registry::shutdown`]).
-///   A registry built by [`Registry::builder`] inserts layers after their dependencies,
-///   so every layer is shut down before the layers it depends on.
+/// * Layers are looked up by their type with [`Registry::get`] and [`Registry::require`].
+/// * Layers can receive events of type `E` through [`Registry::dispatch`].
+/// * Layers shut down in reverse insertion order, see [`Registry::shutdown`]. A registry built by
+///   [`Registry::builder`] inserts every layer after its dependencies.
 ///
-/// Cloning a registry creates another handle to the *same* registry.
+/// Clones of a registry share the same layers.
+///
+/// # Examples
+///
+/// ```
+/// use plug::prelude::*;
+///
+/// let reg: Registry = Registry::new();
+/// reg.insert(String::from("config"));
+///
+/// assert_eq!("config", *reg.require::<String>());
+/// assert!(reg.get::<u32>().is_none());
+/// ```
 pub struct Registry<E = NoDispatch, Err = (), Res = ()>
 {
     inner: Guard<Inner<E, Err, Res>>,
@@ -50,13 +55,18 @@ pub struct Registry<E = NoDispatch, Err = (), Res = ()>
 struct Inner<E, Err, Res>
 {
     map: PlugMap<TypeId, Entry<E, Err, Res>>,
-
-    /// The types of all layers in insertion order
     order: Mutex<Vec<TypeId>>,
 
-    /// `Inner::shutdown`. Stored as function pointer so that `Drop` (which can not
-    /// have the `'static` bounds `shutdown` needs) can call it.
-    shutdown: fn(&Inner<E, Err, Res>, bool),
+    /// `Inner::shutdown`, stored so that `Drop`, which lacks the `'static` bounds, can call it.
+    shutdown: fn(&Inner<E, Err, Res>, Removal),
+}
+
+
+#[derive(Clone, Copy)]
+enum Removal
+{
+    RemoveLayers,
+    KeepLayers,
 }
 
 
@@ -77,7 +87,7 @@ where
     Err: 'static,
     Res: 'static,
 {
-    /// Creates an empty registry
+    /// Creates an empty registry.
     pub fn new() -> Self
     {
         Self {
@@ -89,9 +99,7 @@ where
         }
     }
 
-    /// Returns a weak handle to this registry that layers can store to look up other layers.
-    ///
-    /// See [`RegistryRef`].
+    /// Returns a [`RegistryRef`], a weak handle to this registry.
     pub fn downgrade(&self) -> RegistryRef
     {
         RegistryRef {
@@ -99,16 +107,15 @@ where
         }
     }
 
-    /// Returns a builder that constructs layers together with their dependencies.
+    /// Returns a [`RegistryBuilder`] that constructs layers together with their dependencies.
     pub fn builder() -> RegistryBuilder<E, Err, Res>
     {
         RegistryBuilder::new()
     }
 
-    /// Inserts `layer`. The layer does not receive dispatched events.
+    /// Inserts `layer` without dispatching and returns the replaced layer of the same type.
     ///
-    /// Returns the layer of the same type that was replaced, if there was one.
-    /// Layers that depend on the replaced layer keep using the replaced one.
+    /// Layers depending on the replaced layer keep using it.
     pub fn insert<T>(&self, layer: T) -> Option<Layer<T>>
     where
         T: Send + Sync + 'static,
@@ -116,9 +123,9 @@ where
         self.insert_layer(layer, None, None)
     }
 
-    /// Inserts `layer`, which receives dispatched events through its `Dispatch` implementation.
+    /// Inserts `layer`, which receives dispatched events through its [`Dispatch`] implementation.
     ///
-    /// See [`Registry::insert`].
+    /// Returns the replaced layer of the same type.
     pub fn insert_dispatching<T>(&self, layer: T) -> Option<Layer<T>>
     where
         T: Dispatch<E, Error = Err, Response = Res> + Send + Sync + 'static,
@@ -126,9 +133,9 @@ where
         self.insert_layer(layer, Some(T::dispatch), None)
     }
 
-    /// Inserts `layer`. If `dispatcher` is `Some`, it is called with the layer for every dispatched event.
+    /// Inserts `layer`, which receives dispatched events through `dispatcher` if it is `Some`.
     ///
-    /// See [`Registry::insert`].
+    /// Returns the replaced layer of the same type.
     pub fn insert_with_dispatcher<T>(
         &self,
         layer: T,
@@ -179,79 +186,85 @@ where
         old.map(|old| Inner::downcast(&old))
     }
 
-    /// Returns the layer of type `T`, or `None` if the registry does not contain such a layer.
+    /// Returns the layer of type `T`, or `None` if the registry does not contain it.
     pub fn get<T: 'static>(&self) -> Option<Layer<T>>
     {
-        self.inner
-            .map
-            .get(&TypeId::of::<T>())
-            .map(|entry| Inner::downcast(&entry))
+        let entry = self.inner.map.get(&TypeId::of::<T>())?;
+        Some(Inner::downcast(&entry))
     }
 
     /// Returns the layer of type `T`.
     ///
     /// # Panics
+    ///
     /// Panics if the registry does not contain a layer of type `T`.
     pub fn require<T: 'static>(&self) -> Layer<T>
     {
-        self.get().unwrap_or_else(|| {
+        let Some(layer) = self.get()
+        else
+        {
             panic!(
                 "the layer `{}` is not present in the registry",
                 type_name::<T>()
-            )
-        })
+            );
+        };
+
+        layer
     }
 
-    /// Returns true if the registry contains a layer of type `T`
+    /// Returns `true` if the registry contains a layer of type `T`.
     pub fn contains<T: 'static>(&self) -> bool
     {
         self.inner.map.contains_key(&TypeId::of::<T>())
     }
 
-    /// Returns the number of layers in the registry
+    /// Returns the number of layers.
     pub fn len(&self) -> usize
     {
         self.inner.map.len()
     }
 
-    /// Returns true if the registry contains no layers
+    /// Returns `true` if the registry contains no layers.
     pub fn is_empty(&self) -> bool
     {
         self.inner.map.is_empty()
     }
 
-    /// Sends `event` to all layers that take part in dispatching and returns their results.
-    ///
-    /// The order of the results is unspecified.
+    /// Sends `event` to all dispatching layers and returns their results in no particular order.
     pub fn dispatch(&self, event: &E) -> Vec<Result<Res, Err>>
     {
-        self.inner
-            .map
-            .values()
-            .filter_map(|entry| entry.dispatch.as_ref().map(|dispatch| dispatch(event)))
-            .collect()
+        let mut results = Vec::new();
+
+        for entry in self.inner.map.values()
+        {
+            if let Some(dispatch) = &entry.dispatch
+            {
+                results.push(dispatch(event));
+            }
+        }
+
+        results
     }
 
-    /// Shuts down all layers in the reverse order they were inserted in and removes them.
+    /// Calls the shutdown hooks of all layers in reverse insertion order and removes the layers.
     ///
-    /// Every layer's shutdown hook (`ConstructLayer::on_shutdown`) is called, then the layers are
-    /// removed from the registry. Like values replaced in a `Keep`, removed layers are released
-    /// with a short delay (see `keep::flush`). A layer is dropped once nothing holds a `Layer<T>`
-    /// to it anymore, so dependencies are never dropped before the layers depending on them.
+    /// Removed layers are released with a short delay, like values replaced in a [`Keep<T>`].
+    /// Dependencies are never dropped before the layers depending on them.
     ///
-    /// The shutdown hooks are called automatically when the last handle to the registry is dropped.
-    /// Calling `shutdown` explicitly is necessary if layers hold handles to the registry itself.
-    /// The hooks are called only once.
+    /// The hooks run only once. Dropping the last handle to the registry runs them as well, so
+    /// calling this is only necessary if layers keep the registry alive.
+    ///
+    /// [`Keep<T>`]: keep::Keep
     pub fn shutdown(&self)
     {
-        self.inner.shutdown(true);
+        self.inner.shutdown(Removal::RemoveLayers);
     }
 }
 
 
 impl<E, Err, Res> Inner<E, Err, Res>
 {
-    fn lock_order(&self) -> std::sync::MutexGuard<'_, Vec<TypeId>>
+    fn lock_order(&self) -> MutexGuard<'_, Vec<TypeId>>
     {
         self.order.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -264,23 +277,28 @@ where
     Err: 'static,
     Res: 'static,
 {
-    /// Calls the shutdown hooks in reverse insertion order and removes the layers if `remove` is set
-    fn shutdown(&self, remove: bool)
+    fn shutdown(&self, removal: Removal)
     {
         let order = std::mem::take(&mut *self.lock_order());
 
         for type_id in order.into_iter().rev()
         {
-            let entry = match remove
+            let entry = match removal
             {
-                true => self.map.remove(&type_id),
-                false => self.map.get(&type_id),
+                Removal::RemoveLayers => self.map.remove(&type_id),
+                Removal::KeepLayers => self.map.get(&type_id),
             };
 
-            if let Some(on_shutdown) = entry.as_ref().and_then(|e| e.shutdown.as_ref())
+            let Some(Entry {
+                shutdown: Some(on_shutdown),
+                ..
+            }) = entry.as_deref()
+            else
             {
-                on_shutdown();
-            }
+                continue;
+            };
+
+            on_shutdown();
         }
     }
 
@@ -299,20 +317,34 @@ impl<E, Err, Res> Drop for Inner<E, Err, Res>
 {
     fn drop(&mut self)
     {
-        // Nobody can access the map anymore, so it frees the layers immediately when it is dropped
-        // (instead of the delayed release of `remove`).
-        (self.shutdown)(self, false);
+        // Dropping the map frees the layers immediately, unlike the delayed release of `remove`.
+        (self.shutdown)(self, Removal::KeepLayers);
     }
 }
 
 
-/// Type erased access to a registry's layers, implemented for `WeakGuard<Inner<..>>`.
+impl<E, Err, Resp> Default for Registry<E, Err, Resp>
+where
+    E: 'static,
+    Err: 'static,
+    Resp: 'static,
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
+
+
+/// Type erased access to the layers of a registry.
 trait Lookup: Send + Sync
 {
-    /// Calls `f` with the entry's `Layer<T>` (as `dyn Any`) if the layer exists.
+    /// Calls `f` with the `Layer<T>` stored under `type_id`, if there is one.
     ///
-    /// Returns false if the registry was already dropped.
+    /// Returns `false` if the registry was dropped.
     fn with_layer(&self, type_id: TypeId, f: &mut dyn FnMut(&dyn Any)) -> bool;
+
+    fn is_alive(&self) -> bool;
 }
 
 
@@ -337,33 +369,51 @@ where
 
         true
     }
+
+    fn is_alive(&self) -> bool
+    {
+        self.upgrade().is_some()
+    }
 }
 
 
-/// A weak handle to a registry, for layers that need to look up other layers at runtime.
+/// A weak handle to a registry that lets layers look up other layers at runtime.
 ///
-/// * Created by [`Registry::downgrade`]. The `layer` macro fills fields of type `RegistryRef`
-///   automatically.
-/// * Does not keep the registry alive, so a layer can store it without creating a reference
-///   cycle. Once the last `Registry` handle is gone, lookups return `None`
-///   (this is already the case while the shutdown hooks run).
-/// * Works with registries of any event type. It only looks up layers and can not dispatch.
+/// It does not keep the registry alive, so layers can store it without creating a reference
+/// cycle. Once the last [`Registry`] handle is dropped, lookups find nothing, which is already
+/// the case while the shutdown hooks run. A `RegistryRef` works with registries of any event
+/// type, but can not dispatch.
 ///
-/// Prefer `Layer<T>` fields for layers that are always needed: those are dependencies and are
-/// guaranteed to exist. `RegistryRef` is for layers that are optional, are looked up lazily, or
-/// would form a dependency cycle.
-#[derive(Clone)]
+/// Prefer [`Layer<T>`] fields for layers that are always needed. `RegistryRef` is meant for
+/// layers that are optional or would form a dependency cycle.
+///
+/// Created by [`Registry::downgrade`]. The `layer` macro fills fields of this type.
+///
+/// # Examples
+///
+/// ```
+/// use plug::prelude::*;
+///
+/// let reg: Registry = Registry::new();
+/// let weak = reg.downgrade();
+///
+/// reg.insert(39u32);
+/// assert_eq!(Some(39), weak.get::<u32>().map(|n| *n));
+///
+/// drop(reg);
+/// assert!(!weak.is_alive());
+/// ```
+#[derive(Clone, Default)]
 pub struct RegistryRef
 {
-    /// `None` for a handle that never belonged to a registry (see `Default`)
+    /// `None` if the handle never belonged to a registry.
     registry: Option<Arc<dyn Lookup>>,
 }
 
 
 impl RegistryRef
 {
-    /// Returns the layer of type `T`, or `None` if the registry does not contain such a layer
-    /// or was already dropped.
+    /// Returns the layer of type `T`, or `None` if it does not exist or the registry was dropped.
     pub fn get<T: 'static>(&self) -> Option<Layer<T>>
     {
         let mut layer = None;
@@ -374,7 +424,8 @@ impl RegistryRef
     /// Returns the layer of type `T`.
     ///
     /// # Panics
-    /// Panics if the registry does not contain a layer of type `T` or was already dropped.
+    ///
+    /// Panics if the registry was dropped or does not contain a layer of type `T`.
     pub fn require<T: 'static>(&self) -> Layer<T>
     {
         let mut layer = None;
@@ -387,36 +438,33 @@ impl RegistryRef
             );
         }
 
-        layer.unwrap_or_else(|| {
+        let Some(layer) = layer
+        else
+        {
             panic!(
                 "the layer `{}` is not present in the registry",
                 type_name::<T>()
-            )
-        })
+            );
+        };
+
+        layer
     }
 
-    /// Returns true if the registry is still alive and contains a layer of type `T`
+    /// Returns `true` if the registry is alive and contains a layer of type `T`.
     pub fn contains<T: 'static>(&self) -> bool
     {
-        let mut found = false;
-
-        if let Some(registry) = &self.registry
-        {
-            registry.with_layer(TypeId::of::<T>(), &mut |_| found = true);
-        }
-
-        found
+        self.get::<T>().is_some()
     }
 
-    /// Returns false once the registry was dropped
+    /// Returns `false` once the registry was dropped.
     pub fn is_alive(&self) -> bool
     {
         self.registry
             .as_ref()
-            .is_some_and(|registry| registry.with_layer(TypeId::of::<()>(), &mut |_| {}))
+            .is_some_and(|registry| registry.is_alive())
     }
 
-    /// Stores the layer of type `T` in `out`. Returns false if the registry is gone.
+    /// Stores the layer of type `T` in `out` and returns `false` if the registry was dropped.
     fn lookup<T: 'static>(&self, out: &mut Option<Layer<T>>) -> bool
     {
         let Some(registry) = &self.registry
@@ -426,23 +474,12 @@ impl RegistryRef
         };
 
         registry.with_layer(TypeId::of::<T>(), &mut |layer| {
-            *out = Some(
-                layer
-                    .downcast_ref::<Layer<T>>()
-                    .expect("registry entry does not match the type it is stored under")
-                    .clone(),
-            );
+            let layer = layer
+                .downcast_ref::<Layer<T>>()
+                .expect("registry entry does not match the type it is stored under");
+
+            *out = Some(layer.clone());
         })
-    }
-}
-
-
-impl Default for RegistryRef
-{
-    /// A handle that does not belong to any registry (it behaves like one of a dropped registry)
-    fn default() -> Self
-    {
-        Self { registry: None }
     }
 }
 
@@ -454,18 +491,5 @@ impl std::fmt::Debug for RegistryRef
         f.debug_struct("RegistryRef")
             .field("alive", &self.is_alive())
             .finish()
-    }
-}
-
-
-impl<E, Err, Resp> Default for Registry<E, Err, Resp>
-where
-    E: 'static,
-    Err: 'static,
-    Resp: 'static,
-{
-    fn default() -> Self
-    {
-        Self::new()
     }
 }

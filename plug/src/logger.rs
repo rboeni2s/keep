@@ -1,81 +1,100 @@
-//! A small logger setup based on `fern` (feature `logger`, not enabled by default).
+//! Sets up logging with `fern`, enabled by the `logger` feature.
+//!
+//! The environment variables `PLUG_LOG` (level) and `PLUG_LOG_FILE` (file) override the
+//! configuration.
+//!
+//! # Examples
 //!
 //! ```no_run
 //! use plug::logger::{LevelFilter, Logger};
 //!
-//! // Either with the defaults: level `Debug`, stdout and `<executable name>.log`
-//! plug::logger::init()?;
-//!
-//! // ... or configured
-//! Logger::new()
-//!     .level(LevelFilter::Info)
-//!     .file(None::<&str>)
-//!     .init()?;
+//! Logger::new().level(LevelFilter::Info).without_file().init()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
-//!
-//! The environment variables `PLUG_LOG` (level) and `PLUG_LOG_FILE` (file) override the configuration.
 
 pub use log::LevelFilter;
 use std::{env::var, path::PathBuf};
 
 
-/// Logger configuration
+/// The configuration of the logger.
 pub struct Logger
 {
     level: LevelFilter,
-    stdout: bool,
+    stdout: Option<std::io::Stdout>,
     file: Option<PathBuf>,
 }
 
 
 impl Logger
 {
-    /// Level `Debug`, logs to stdout and to `<executable name>.log`
+    /// Creates a configuration that logs `Debug` and above to stdout and `<executable name>.log`.
     pub fn new() -> Self
     {
         let name = std::env::current_exe()
             .ok()
-            .and_then(|exe| exe.file_stem().map(|s| s.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "plug".into());
+            .and_then(|exe| Some(exe.file_stem()?.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| String::from("plug"));
 
         Self {
             level: LevelFilter::Debug,
-            stdout: true,
+            stdout: Some(std::io::stdout()),
             file: Some(PathBuf::from(format!("{name}.log"))),
         }
     }
 
-    /// Sets the maximum level that is logged
+    /// Sets the maximum level that is logged.
     pub fn level(mut self, level: LevelFilter) -> Self
     {
         self.level = level;
         self
     }
 
-    /// Enables or disables logging to stdout
-    pub fn stdout(mut self, stdout: bool) -> Self
+    /// Stops logging to stdout.
+    pub fn without_stdout(mut self) -> Self
     {
-        self.stdout = stdout;
+        self.stdout = None;
         self
     }
 
-    /// Sets the log file, `None` disables logging to a file
-    pub fn file(mut self, file: Option<impl Into<PathBuf>>) -> Self
+    /// Logs to `file` instead of `<executable name>.log`.
+    pub fn file(mut self, file: impl Into<PathBuf>) -> Self
     {
-        self.file = file.map(Into::into);
+        self.file = Some(file.into());
         self
     }
 
-    /// Installs the logger. Fails if a logger was already installed or the file can not be opened.
+    /// Stops logging to a file.
+    pub fn without_file(mut self) -> Self
+    {
+        self.file = None;
+        self
+    }
+
+    /// Installs the logger.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a logger is already installed or the log file can not be opened.
     pub fn init(self) -> Result<(), Box<dyn std::error::Error>>
     {
-        let level = var("PLUG_LOG")
-            .ok()
-            .and_then(|level| parse_level(&level))
-            .unwrap_or(self.level);
+        let Self {
+            level,
+            stdout,
+            file,
+        } = self;
 
-        let file = var("PLUG_LOG_FILE").ok().map(PathBuf::from).or(self.file);
+        let level = match var("PLUG_LOG").unwrap_or_default().to_lowercase().trim()
+        {
+            "trace" => LevelFilter::Trace,
+            "debug" => LevelFilter::Debug,
+            "info" => LevelFilter::Info,
+            "warning" | "warn" => LevelFilter::Warn,
+            "error" | "err" => LevelFilter::Error,
+            "none" | "off" | "false" => LevelFilter::Off,
+            _ => level,
+        };
+
+        let file = var("PLUG_LOG_FILE").ok().map(PathBuf::from).or(file);
 
         let mut dispatch = fern::Dispatch::new()
             .format(|out, msg, record| {
@@ -89,9 +108,9 @@ impl Logger
             })
             .level(level);
 
-        if self.stdout
+        if let Some(stdout) = stdout
         {
-            dispatch = dispatch.chain(std::io::stdout());
+            dispatch = dispatch.chain(stdout);
         }
 
         if let Some(file) = file
@@ -114,22 +133,11 @@ impl Default for Logger
 }
 
 
-fn parse_level(level: &str) -> Option<LevelFilter>
-{
-    Some(match level.to_lowercase().trim()
-    {
-        "trace" => LevelFilter::Trace,
-        "debug" => LevelFilter::Debug,
-        "info" => LevelFilter::Info,
-        "warning" | "warn" => LevelFilter::Warn,
-        "error" | "err" => LevelFilter::Error,
-        "none" | "off" | "false" => LevelFilter::Off,
-        _ => return None,
-    })
-}
-
-
-/// Installs a logger with the default configuration (see [`Logger::new`])
+/// Installs a logger with the default configuration of [`Logger::new`].
+///
+/// # Errors
+///
+/// Returns an error if a logger is already installed or the log file can not be opened.
 pub fn init() -> Result<(), Box<dyn std::error::Error>>
 {
     Logger::new().init()

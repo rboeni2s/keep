@@ -90,7 +90,6 @@ fn guard_compares_values()
     assert!(Guard::new(1) < Guard::new(2));
     assert_eq!("Gwen", a.to_string());
 
-    // Guards can be used as keys and looked up by the guarded value
     let set = HashSet::from([a]);
     assert!(set.contains(&String::from("Gwen")));
 }
@@ -120,7 +119,6 @@ fn weak_guards()
 
     assert!(weak.upgrade().unwrap().ptr_eq(&guard));
 
-    // The last strong guard drops the value, even though weak guards still exist
     drop(guard);
     assert_eq!(1, drops.load(Ordering::SeqCst));
     assert!(weak.upgrade().is_none());

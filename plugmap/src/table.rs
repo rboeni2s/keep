@@ -1,20 +1,13 @@
-use crossbeam_epoch::{Atomic, Guard as Pin, Shared};
+use crossbeam_epoch::{Atomic, Guard as Pin};
 use keep::Guard;
-use std::{
-    borrow::Borrow,
-    sync::{Mutex, MutexGuard, atomic::Ordering},
-};
+use std::sync::{Mutex, MutexGuard, atomic::Ordering};
 
 
-/// Tag of a bucket head that was moved to the next (bigger) table during a resize.
-///
-/// A moved bucket is empty, its entries have to be looked up in `Table::next`.
+/// Tags the head of a bucket whose entries were moved to `Table::next` during a resize.
 pub(crate) const MOVED: usize = 1;
 
 
-/// A single entry of the map.
-///
-/// Nodes are immutable once they were published. Updating an entry replaces its node.
+/// An entry of the map. Nodes are immutable once published, updates replace the node.
 pub(crate) struct Node<K, V>
 {
     pub hash: u64,
@@ -24,10 +17,7 @@ pub(crate) struct Node<K, V>
 }
 
 
-/// A bucket is a linked list of nodes.
-///
-/// * Readers traverse the list without locking (protected by an epoch pin).
-/// * Writers modify the list only while holding `lock`.
+/// A linked list of nodes. Readers traverse it while pinned, writers modify it while holding `lock`.
 pub(crate) struct Bucket<K, V>
 {
     pub head: Atomic<Node<K, V>>,
@@ -37,11 +27,10 @@ pub(crate) struct Bucket<K, V>
 
 impl<K, V> Bucket<K, V>
 {
-    /// Locks the bucket for writing
+    /// Locks the bucket for writing.
     pub fn lock(&self) -> MutexGuard<'_, ()>
     {
-        // The lock protects no data itself, so a poisoned lock can be used as usual:
-        // writers only change the list through single atomic stores.
+        // Writers only change the list through single atomic stores, so poisoning is harmless.
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -51,7 +40,7 @@ pub(crate) struct Table<K, V>
 {
     buckets: Box<[Bucket<K, V>]>,
 
-    /// The table this table is being resized into. Set before the first bucket is moved.
+    /// The table this table is resized into. Set before the first bucket is moved.
     pub next: Atomic<Table<K, V>>,
 }
 
@@ -102,39 +91,14 @@ impl<K, V> Table<K, V>
         &self.buckets
     }
 
-    /// Returns the table moved buckets of this table can be found in.
+    /// Returns the table the moved buckets of this table are in.
     ///
     /// # Safety
-    /// Must only be called after observing a moved bucket of this table (with `Acquire`).
+    ///
+    /// Must only be called after observing a moved bucket of this table with `Acquire`.
     #[inline]
     pub unsafe fn next<'g>(&self, pin: &'g Pin) -> &'g Table<K, V>
     {
         unsafe { self.next.load(Ordering::Acquire, pin).deref() }
     }
-}
-
-
-/// Searches `key` in the bucket list starting at `head`.
-pub(crate) fn find_in_list<'g, K, V, Q>(
-    mut current: Shared<'g, Node<K, V>>,
-    hash: u64,
-    key: &Q,
-    pin: &'g Pin,
-) -> Option<&'g Node<K, V>>
-where
-    K: Borrow<Q>,
-    Q: Eq + ?Sized,
-{
-    // SAFETY: nodes reachable while pinned are only freed deferred
-    while let Some(node) = unsafe { current.as_ref() }
-    {
-        if node.hash == hash && (*node.key).borrow() == key
-        {
-            return Some(node);
-        }
-
-        current = node.next.load(Ordering::Acquire, pin);
-    }
-
-    None
 }

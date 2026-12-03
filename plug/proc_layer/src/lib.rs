@@ -1,4 +1,4 @@
-//! Macros for `plug`. Use them through `plug::prelude::*`.
+//! Provides the macros of `plug`. Use them through `plug::prelude::*`.
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
@@ -10,19 +10,13 @@ use syn::{
 };
 
 
-/// Arguments of `#[layer(..)]`
 #[derive(Default)]
 struct LayerArgs
 {
-    /// `dispatch = EventType`: the layer receives the registry's events through its `Dispatch` impl
     dispatch: Option<syn::Type>,
-    /// `error = ErrorType` (requires `dispatch`)
     error: Option<syn::Type>,
-    /// `response = ResponseType` (requires `dispatch`)
     response: Option<syn::Type>,
-    /// `init = path`: called as `path(&mut layer)` after the layer was constructed
     init: Option<syn::ExprPath>,
-    /// `shutdown = path`: called as `path(&layer)` when the registry shuts down
     shutdown: Option<syn::ExprPath>,
 }
 
@@ -39,16 +33,16 @@ impl Parse for LayerArgs
 
             if !input.peek(Token![=])
             {
-                let hint = if key == "dispatch"
+                let message = match key == "dispatch"
                 {
-                    "`dispatch` needs the event type of the registry: `#[layer(dispatch = MyEvent)]`"
-                }
-                else
-                {
-                    "expected `key = value`"
+                    true =>
+                    {
+                        "`dispatch` needs the event type of the registry: `#[layer(dispatch = MyEvent)]`"
+                    }
+                    false => "expected `key = value`",
                 };
 
-                return Err(syn::Error::new(key.span(), hint));
+                return Err(syn::Error::new(key.span(), message));
             }
 
             input.parse::<Token![=]>()?;
@@ -97,22 +91,16 @@ impl Parse for LayerArgs
 }
 
 
-/// How a field of a layer is initialized
 enum Role
 {
-    /// `Layer<T>`: a dependency, taken from the registry
     Dependency(syn::Type),
-    /// `EventSubscriber<E>`: subscribes to `EventEmitter<E>`
     Subscription
     {
         event: syn::Type,
         capacity: Option<syn::Expr>,
     },
-    /// `RegistryRef`: a weak handle to the registry
     Registry,
-    /// `#[value = expr]`
     Value(syn::Expr),
-    /// Any other field: `Default::default()`
     Default,
 }
 
@@ -125,7 +113,7 @@ struct LayerField
 }
 
 
-/// Returns `T` if `ty` is `Name<T>` (the last path segment is `Name` with a single type argument)
+/// Returns `T` if the last path segment of `ty` is `name<T>`.
 fn generic_arg_of<'a>(ty: &'a syn::Type, name: &str) -> Option<&'a syn::Type>
 {
     let syn::Type::Path(path) = ty
@@ -155,40 +143,7 @@ fn generic_arg_of<'a>(ty: &'a syn::Type, name: &str) -> Option<&'a syn::Type>
 }
 
 
-/// Returns true if `ty` is `RegistryRef` (the last path segment, without arguments)
-fn is_registry_ref(ty: &syn::Type) -> bool
-{
-    matches!(
-        ty,
-        syn::Type::Path(path)
-            if path.qself.is_none()
-            && path.path.segments.last().is_some_and(|s| s.ident == "RegistryRef" && s.arguments.is_none())
-    )
-}
-
-
-/// Parses `#[event(capacity = expr)]`
-fn parse_event_attr(attr: &syn::Attribute) -> syn::Result<Option<syn::Expr>>
-{
-    let mut capacity = None;
-
-    attr.parse_nested_meta(|meta| {
-        if meta.path.is_ident("capacity")
-        {
-            capacity = Some(meta.value()?.parse()?);
-            Ok(())
-        }
-        else
-        {
-            Err(meta.error("unknown event option, expected `capacity = ..`"))
-        }
-    })?;
-
-    Ok(capacity)
-}
-
-
-/// Determines the role of `field` and removes the attributes that belong to this macro from it.
+/// Determines the role of `field` and removes the attributes of this macro from it.
 fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField>
 {
     let mut value = None;
@@ -202,13 +157,31 @@ fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField
         {
             match &attr.meta
             {
-                syn::Meta::NameValue(nv) => Ok(value = Some(nv.value.clone())),
-                _ => Err(syn::Error::new(attr.span(), "expected `#[value = expression]`")),
+                syn::Meta::NameValue(nv) =>
+                {
+                    value = Some(nv.value.clone());
+                    Ok(())
+                }
+                syn::Meta::Path(_) | syn::Meta::List(_) =>
+                {
+                    Err(syn::Error::new(attr.span(), "expected `#[value = expression]`"))
+                }
             }
         }
         else if path.is_ident("event")
         {
-            parse_event_attr(attr).map(|capacity| event = Some((attr.span(), capacity)))
+            let mut capacity = None;
+
+            attr.parse_nested_meta(|meta| {
+                if !meta.path.is_ident("capacity")
+                {
+                    return Err(meta.error("unknown event option, expected `capacity = ..`"));
+                }
+
+                capacity = Some(meta.value()?.parse()?);
+                Ok(())
+            })
+            .map(|()| event = Some((attr.span(), capacity)))
         }
         else if path.is_ident("layer")
         {
@@ -242,6 +215,20 @@ fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField
         return Err(error);
     }
 
+    let is_registry_ref = match &field.ty
+    {
+        syn::Type::Path(path) =>
+        {
+            path.qself.is_none()
+                && path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "RegistryRef" && s.arguments.is_none())
+        }
+        _ => false,
+    };
+
     let role = match (value, event)
     {
         (Some(_), Some((span, _))) =>
@@ -270,7 +257,7 @@ fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField
                     "`#[event]` can only be used on fields of type `EventSubscriber<E>`",
                 ));
             }
-            else if is_registry_ref(&field.ty)
+            else if is_registry_ref
             {
                 Role::Registry
             }
@@ -308,31 +295,60 @@ fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField
 fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
 -> syn::Result<proc_macro2::TokenStream>
 {
-    let fields = item
-        .fields
-        .iter_mut()
-        .enumerate()
-        .map(|(index, field)| analyze_field(index, field))
-        .collect::<syn::Result<Vec<_>>>()?;
+    let LayerArgs {
+        dispatch,
+        error,
+        response,
+        init,
+        shutdown,
+    } = args;
+
+    let mut fields = Vec::new();
+    for (index, field) in item.fields.iter_mut().enumerate()
+    {
+        fields.push(analyze_field(index, field)?);
+    }
 
     let name = &item.ident;
     let p = quote! { ::plug::__private };
+    let mut impl_generics = item.generics.clone();
 
-    // The registry types: concrete for dispatching layers, otherwise the layer works in any registry
-    let (event, error, response) = match &args.dispatch
+    // Layers without `dispatch` work in any registry, so the registry types become generic.
+    let (event, error, response) = match &dispatch
     {
         Some(event) =>
         {
             let unit: syn::Type = syn::parse_quote! { () };
             (
                 quote! { #event },
-                args.error.clone().unwrap_or(unit.clone()),
-                args.response.clone().unwrap_or(unit),
+                error.unwrap_or(unit.clone()),
+                response.unwrap_or(unit),
             )
         }
 
         None =>
         {
+            impl_generics
+                .params
+                .push(syn::parse_quote! { __PlugE: 'static });
+            impl_generics
+                .params
+                .push(syn::parse_quote! { __PlugErr: 'static });
+            impl_generics
+                .params
+                .push(syn::parse_quote! { __PlugRes: 'static });
+
+            let where_clause = impl_generics.make_where_clause();
+            for LayerField { role, .. } in &fields
+            {
+                if let Role::Dependency(ty) = role
+                {
+                    where_clause
+                        .predicates
+                        .push(syn::parse_quote! { #ty: #p::ConstructLayer<__PlugE, __PlugErr, __PlugRes> });
+                }
+            }
+
             (
                 quote! { __PlugE },
                 syn::parse_quote! { __PlugErr },
@@ -341,56 +357,21 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
         }
     };
 
-    let mut impl_generics = item.generics.clone();
-
-    if args.dispatch.is_none()
-    {
-        impl_generics
-            .params
-            .push(syn::parse_quote! { __PlugE: 'static });
-        impl_generics
-            .params
-            .push(syn::parse_quote! { __PlugErr: 'static });
-        impl_generics
-            .params
-            .push(syn::parse_quote! { __PlugRes: 'static });
-
-        // A layer that works in any registry needs dependencies that work in that registry, too
-        let where_clause = impl_generics.make_where_clause();
-
-        for field in &fields
-        {
-            if let Role::Dependency(ty) = &field.role
-            {
-                where_clause.predicates.push(
-                    syn::parse_quote! { #ty: #p::ConstructLayer<__PlugE, __PlugErr, __PlugRes> },
-                );
-            }
-        }
-    }
-
     let (impl_generics, _, where_clause) = impl_generics.split_for_impl();
     let (_, ty_generics, _) = item.generics.split_for_impl();
 
-    // Dependencies and subscriptions first, then all other fields in declaration order,
-    // so `#[value = ..]` expressions can use `reg`, dependencies and earlier fields.
-    let mut bindings = Vec::new();
+    // Values are bound last, so `#[value = ..]` can use dependencies and earlier fields.
+    let mut early_bindings = Vec::new();
+    let mut late_bindings = Vec::new();
     let mut deps = Vec::new();
 
-    for field in fields.iter().filter(|f| {
-        matches!(
-            f.role,
-            Role::Dependency(_) | Role::Subscription { .. } | Role::Registry
-        )
-    })
+    for LayerField { binding, role, .. } in &fields
     {
-        let binding = &field.binding;
-
-        match &field.role
+        match role
         {
             Role::Dependency(ty) =>
             {
-                bindings.push(quote! { let #binding = reg.require::<#ty>(); });
+                early_bindings.push(quote! { let #binding = reg.require::<#ty>(); });
                 deps.push(quote! { #p::LayerInfo::new::<#ty>() });
             }
 
@@ -402,49 +383,43 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
                     None => quote! { subscribe() },
                 };
 
-                bindings.push(
+                early_bindings.push(
                     quote! { let #binding = reg.require::<#p::EventEmitter<#event>>().#subscribe; },
                 );
                 deps.push(quote! { #p::LayerInfo::new::<#p::EventEmitter<#event>>() });
             }
 
-            Role::Registry => bindings.push(quote! { let #binding = reg.downgrade(); }),
-
-            _ => unreachable!(),
+            Role::Registry => early_bindings.push(quote! { let #binding = reg.downgrade(); }),
+            Role::Value(expr) => late_bindings.push(quote! { let #binding = #expr; }),
+            Role::Default => late_bindings.push(quote! { let #binding = #p::Default::default(); }),
         }
     }
 
-    for field in &fields
+    let mut members = Vec::new();
+    let mut bindings = Vec::new();
+    for LayerField {
+        member, binding, ..
+    } in &fields
     {
-        let binding = &field.binding;
-
-        match &field.role
-        {
-            Role::Value(expr) => bindings.push(quote! { let #binding = #expr; }),
-            Role::Default => bindings.push(quote! { let #binding = #p::Default::default(); }),
-            _ =>
-            {}
-        }
+        members.push(member);
+        bindings.push(binding);
     }
 
-    let members = fields.iter().map(|f| &f.member);
-    let field_bindings = fields.iter().map(|f| &f.binding);
-
-    let construct_body = match &args.init
+    let construct_body = match &init
     {
         Some(init) =>
         {
             quote! {
-                let mut __plug_layer = Self { #(#members: #field_bindings),* };
+                let mut __plug_layer = Self { #(#members: #bindings),* };
                 #init(&mut __plug_layer);
                 __plug_layer
             }
         }
 
-        None => quote! { Self { #(#members: #field_bindings),* } },
+        None => quote! { Self { #(#members: #bindings),* } },
     };
 
-    let dispatcher = args.dispatch.as_ref().map(|_| {
+    let dispatcher = dispatch.as_ref().map(|_| {
         quote! {
             fn dispatcher() -> ::std::option::Option<#p::DispatchFn<Self, #event, #error, #response>>
             {
@@ -453,7 +428,7 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
         }
     });
 
-    let on_shutdown = args.shutdown.as_ref().map(|shutdown| {
+    let on_shutdown = shutdown.as_ref().map(|shutdown| {
         quote! {
             fn on_shutdown(&self)
             {
@@ -470,7 +445,8 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
             #[allow(unused_variables)]
             fn construct(reg: &#p::Registry<#event, #error, #response>) -> Self
             {
-                #(#bindings)*
+                #(#early_bindings)*
+                #(#late_bindings)*
                 #construct_body
             }
 
@@ -486,23 +462,27 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
 }
 
 
-/// Turns a struct into a layer that can be built by a registry (implements `ConstructLayer`).
+/// Turns a struct into a layer by implementing `ConstructLayer` for it.
 ///
-/// The role of every field is determined by its type:
-/// * `Layer<T>`: a dependency on the layer `T`, taken from the registry.
-/// * `EventSubscriber<E>`: a subscription to `EventEmitter<E>`. The queue size can be
-///   set with `#[event(capacity = 256)]`.
-/// * `RegistryRef`: a weak handle to the registry, to look up other layers at runtime.
-/// * `#[value = expr]`: initialized with `expr`. The expression can use `reg` (the registry),
-///   dependencies, subscriptions and all fields declared before it.
-/// * Any other field is initialized with `Default::default()`.
+/// The type of a field determines what it is initialized with:
+///
+/// * `Layer<T>`: the layer `T`, which becomes a dependency.
+/// * `EventSubscriber<E>`: a subscription to `EventEmitter<E>`. `#[event(capacity = N)]` sets
+///   the queue size.
+/// * `RegistryRef`: a weak handle to the registry.
+/// * `#[value = expr]`: `expr`, which can use `reg`, dependencies, subscriptions and the fields
+///   declared before it.
+/// * Any other field: `Default::default()`.
 ///
 /// Arguments:
-/// * `dispatch = E`: the layer receives the events of a `Registry<E>` through its `Dispatch<E>`
-///   implementation. `error = Err` and `response = Res` set the other registry types (default `()`).
-///   Layers without `dispatch` can be used in any registry.
-/// * `init = path`: called as `path(&mut layer)` after construction.
-/// * `shutdown = path`: called as `path(&layer)` when the registry shuts down.
+///
+/// * `dispatch = E` makes the layer receive the events of a `Registry<E>` through its
+///   `Dispatch<E>` implementation. `error = Err` and `response = Res` set the other registry
+///   types, both default to `()`. Layers without `dispatch` work in any registry.
+/// * `init = path` calls `path(&mut layer)` after construction.
+/// * `shutdown = path` calls `path(&layer)` when the registry shuts down.
+///
+/// # Examples
 ///
 /// ```ignore
 /// #[layer(dispatch = AppEvent, shutdown = Self::stop)]
@@ -527,7 +507,6 @@ pub fn layer(attr: TokenStream, input: TokenStream) -> TokenStream
 }
 
 
-/// Arguments of `registry![..]`: `[<E, Err, Res>] Layer, Layer, ..`
 struct RegistryArgs
 {
     generics: Option<syn::AngleBracketedGenericArguments>,
@@ -539,13 +518,10 @@ impl Parse for RegistryArgs
 {
     fn parse(input: ParseStream) -> syn::Result<Self>
     {
-        let generics = if input.peek(Token![<])
+        let generics = match input.peek(Token![<])
         {
-            Some(input.parse()?)
-        }
-        else
-        {
-            None
+            true => Some(input.parse()?),
+            false => None,
         };
 
         Ok(Self {
@@ -558,20 +534,23 @@ impl Parse for RegistryArgs
 
 /// Builds a registry from the given layers and all of their dependencies.
 ///
-/// * `registry![A, B]` builds a `Registry` (without dispatching).
-/// * `registry![<AppEvent> A, B]` builds a `Registry<AppEvent>`,
-///   `registry![<AppEvent, Err, Res> A, B]` a `Registry<AppEvent, Err, Res>`.
+/// `registry![A, B]` builds a `Registry` without dispatching. The registry types can be given
+/// in angle brackets: `registry![<AppEvent> A, B]` or `registry![<AppEvent, Err, Res> A, B]`.
 ///
-/// Panics if the dependencies form a cycle. Use `Registry::builder()` to handle that error.
+/// # Panics
+///
+/// Panics if the dependencies form a cycle. `Registry::builder()` returns an error instead.
 #[proc_macro]
 pub fn registry(input: TokenStream) -> TokenStream
 {
     let RegistryArgs { generics, layers } = syn::parse_macro_input!(input as RegistryArgs);
     let p = quote! { ::plug::__private };
 
-    let generics = generics
-        .map(|g| quote! { #g })
-        .unwrap_or(quote! { <#p::NoDispatch> });
+    let generics = match generics
+    {
+        Some(generics) => quote! { #generics },
+        None => quote! { <#p::NoDispatch> },
+    };
 
     let layers = layers.iter();
 

@@ -1,8 +1,10 @@
+//! A virtual human presses the buttons of an mp3 player, connected through events.
+
 use plug::prelude::*;
 
 
 #[derive(Debug, Clone, Copy)]
-enum PlayerBtn
+enum PlayerButton
 {
     Play,
     Next,
@@ -10,64 +12,53 @@ enum PlayerBtn
 }
 
 
-/// Models a simple Mp3-Player
 #[layer]
 struct Mp3Player
 {
-    // Fields of type `EventSubscriber<E>` subscribe to all `E` events.
-    // The number of queued events can be limited with `#[event(capacity = 16)]`.
-    player_key_events: EventSubscriber<PlayerBtn>,
+    // Fields of type `EventSubscriber<E>` receive all `E` events.
+    // `#[event(capacity = N)]` limits the number of queued events.
+    buttons: EventSubscriber<PlayerButton>,
 }
 
 
 impl Mp3Player
 {
-    /// Will dispatch all events received by the event subscriber
-    fn dispatch_events(&self)
+    fn handle_buttons(&self)
     {
-        // Dispatch all of the queued events...
-        // (`recv()` and `recv_timeout()` would wait for events instead)
-        for event in self.player_key_events.drain()
+        // `recv` and `recv_timeout` would wait for events instead.
+        for button in self.buttons.drain()
         {
-            println!("{event:?} was pressed!");
+            println!("{button:?} was pressed!");
         }
     }
 }
 
 
-/// Models a virtual human using the Mp3-Player
 #[layer]
 struct VirtualHuman
 {
-    // Get a handle to the event emitter for `PlayerBtn` events
-    mp3_keys: Layer<EventEmitter<PlayerBtn>>,
+    buttons: Layer<EventEmitter<PlayerButton>>,
 }
 
 
 impl VirtualHuman
 {
-    /// Sends a `PlayerBtn` event
-    fn press_btn(&self, btn: PlayerBtn)
+    fn press(&self, button: PlayerButton)
     {
-        // Sends the event to all subscribers of `PlayerBtn` events.
-        // All of the events will be queued by each of the subscribers until
-        // they are dispatched.
-        self.mp3_keys.emit(btn);
+        // Every subscriber queues the event until it takes it.
+        self.buttons.emit(button);
     }
 }
 
 
 fn main()
 {
-    // Build the service registry
     let reg = registry![Mp3Player, VirtualHuman];
 
-    // Press a few buttons
     let human = reg.require::<VirtualHuman>();
-    human.press_btn(PlayerBtn::Play);
-    human.press_btn(PlayerBtn::Next);
-    human.press_btn(PlayerBtn::Previous);
+    human.press(PlayerButton::Play);
+    human.press(PlayerButton::Next);
+    human.press(PlayerButton::Previous);
 
-    // Now dispatch the events on the mp3 player
-    reg.require::<Mp3Player>().dispatch_events();
+    reg.require::<Mp3Player>().handle_buttons();
 }

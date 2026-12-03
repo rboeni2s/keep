@@ -1,9 +1,7 @@
-//! Multi-threaded stress tests for `Keep<T>`.
+//! Stress tests for races between readers and writers of a `Keep<T>`.
 //!
-//! These tests hammer a single `Keep<T>` from several threads at once to provoke races
-//! between readers (`read`) and writers (`write`, `swap`, `cas`). A broken memory reclamation
-//! scheme typically shows up here as a crash (use-after-free / double-free), corrupted values
-//! or leaked values. Running them under AddressSanitizer makes failures much more reliable:
+//! Reclamation bugs show up as crashes, corrupted or leaked values. AddressSanitizer
+//! detects them much more reliably:
 //!
 //! ```bash
 //! RUSTFLAGS="-Zsanitizer=address" cargo test -p keep --target x86_64-unknown-linux-gnu --test test_mt
@@ -23,8 +21,7 @@ const ITERATIONS: usize = 20_000;
 const THREADS: usize = 8;
 
 
-/// A value that keeps track of how many instances of it are alive
-/// and that can detect being accessed after it was dropped.
+/// Counts its live instances and detects being accessed after it was dropped.
 struct Tracked
 {
     magic: u64,
@@ -70,10 +67,7 @@ impl Drop for Tracked
 }
 
 
-/// Waits until all values replaced by writes were reclaimed.
-///
-/// Values replaced through `write`, `swap` or `cas` are freed with a delay, so this
-/// repeatedly drives reclamation until `live` reaches zero (or gives up).
+/// Drives the delayed reclamation until all values were dropped and panics if they never are.
 fn assert_all_reclaimed(live: &AtomicIsize)
 {
     for _ in 0..100_000
@@ -156,8 +150,7 @@ fn concurrent_swap()
 }
 
 
-/// Every thread increments a shared counter with a cas loop.
-/// If `cas` is linearizable no increment can get lost.
+/// Loses increments if `cas` is not linearizable.
 #[test]
 fn cas_counter_is_exact()
 {
@@ -200,8 +193,7 @@ fn cas_counter_is_exact()
 }
 
 
-/// Cloned `Keep<T>` handles share the same value. Writes through one handle
-/// must be visible through all others and dropping handles concurrently must be safe.
+/// Writes are visible through all clones and clones can be dropped concurrently.
 #[test]
 fn shared_handles()
 {
@@ -242,8 +234,7 @@ fn shared_handles()
 }
 
 
-/// Guards obtained from a `Keep<T>` must stay valid on other threads
-/// even after the value was replaced and the keep itself was dropped.
+/// Guards stay valid after the value was replaced and the keep was dropped.
 #[test]
 fn guards_outlive_writes()
 {

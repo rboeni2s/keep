@@ -3,15 +3,15 @@ use keep::prelude::*;
 use std::hash::{BuildHasher, Hash};
 
 
-/// Iterator over the entries of a [`PlugMap`]. See [`PlugMap::iter`].
+/// An iterator over the entries of a [`PlugMap`], created by [`PlugMap::iter`].
 ///
 /// The iterator does not lock the map and does not keep it pinned between calls to `next`.
 pub struct Iter<K, V, S>
 {
     map: PlugMap<K, V, S>,
 
-    /// Number of buckets when the iteration started. The table only grows, so every bucket of
-    /// that table corresponds to the buckets `index + n * modulus` of every newer table.
+    /// The number of buckets when the iteration started. The table only grows, so bucket `i`
+    /// of that table corresponds to the buckets `i + n * modulus` of every newer table.
     modulus: usize,
     index: usize,
     buffer: Vec<(Guard<K>, Guard<V>)>,

@@ -1,15 +1,13 @@
-# plug: split an application backend into layers
+# plug
 
-`plug` helps to split the backend of an application into small, independent *layers*
-(services) that depend on each other. Layers are plain structs. A registry constructs
-them in dependency order, shares them between threads and shuts them down again.
-
-The toolkit consists of three crates:
+`plug` splits the backend of an application into small, independent layers. Layers are plain
+structs. A registry constructs them in dependency order, shares them between threads and shuts
+them down again.
 
 | Crate | Content |
 |---|---|
 | [`plug`](plug) | Layers, the registry, dispatching and events. Re-exports the other two crates. |
-| [`keep`](keep) | `Guard<T>` (a reference counted handle like `Arc<T>`) and `Keep<T>` (a value that many threads can read and replace without locks). |
+| [`keep`](keep) | `Guard<T>`, a reference counted handle like `Arc<T>`, and `Keep<T>`, a value that threads read and replace without locks. |
 | [`plugmap`](plugmap) | `PlugMap<K, V>`, a concurrent hash map optimized for reading. |
 
 ## Example
@@ -17,44 +15,44 @@ The toolkit consists of three crates:
 ```rust
 use plug::prelude::*;
 
-/// A "database" layer. Fields without attribute are initialized with `Default::default()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct UserId(u32);
+
 #[layer]
 struct Db
 {
-    users: PlugMap<u32, String>,
+    users: PlugMap<UserId, String>,
 }
 
-/// A layer depending on `Db`: fields of type `Layer<T>` are dependencies.
 #[layer]
 struct Users
 {
     db: Layer<Db>,
 
-    #[value = Keep::new(1)]
+    #[value = Keep::new(0)]
     next_id: Keep<u32>,
 }
 
 impl Users
 {
-    fn register(&self, name: &str) -> u32
+    fn register(&self, name: &str) -> UserId
     {
-        let id = *self.next_id.update(|id| id + 1);
+        let id = UserId(*self.next_id.update(|id| id + 1));
         self.db.users.insert(id, name.to_string());
         id
     }
 
-    fn name(&self, id: u32) -> Option<String>
+    fn name(&self, id: UserId) -> Option<String>
     {
-        self.db.users.get(&id).map(|name| name.to_string())
+        let name = self.db.users.get(&id)?;
+        Some(name.to_string())
     }
 }
 
 fn main()
 {
-    // Constructs `Db` and then `Users`
     let registry = registry![Users];
 
-    // Registries and layers can be shared between threads
     let reg = registry.clone();
     let id = std::thread::spawn(move || reg.require::<Users>().register("Gwen"))
         .join()
@@ -64,32 +62,34 @@ fn main()
 }
 ```
 
-## What layers can do
+`registry![Users]` constructs `Db` first, because `Users` depends on it.
 
-The role of a field in a `#[layer]` struct is determined by its type:
+## Layers
+
+The type of a field in a `#[layer]` struct determines what it is initialized with:
 
 | Field | Initialized with |
 |---|---|
 | `Layer<T>` | the layer `T`, which becomes a dependency |
 | `EventSubscriber<E>` | a subscription to the `EventEmitter<E>` layer, `#[event(capacity = N)]` sets the queue size |
 | `RegistryRef` | a weak handle to the registry, to look up other layers at runtime |
-| `#[value = expr]` | `expr`, which can use `reg`, dependencies and fields declared before it |
+| `#[value = expr]` | `expr`, which can use `reg`, dependencies and the fields declared before it |
 | anything else | `Default::default()` |
 
 Arguments of `#[layer(..)]`:
 
-* `dispatch = E` (and optionally `error = Err`, `response = Res`): the layer receives the
-  events of a `Registry<E, Err, Res>` through its `Dispatch<E>` implementation.
-* `init = Self::start`: called with `&mut self` after construction.
-* `shutdown = Self::stop`: called when the registry shuts down. Layers shut down in reverse
-  dependency order.
+- `dispatch = E` makes the layer receive the events of a `Registry<E>` through its `Dispatch<E>`
+  implementation. `error = Err` and `response = Res` set the other registry types.
+- `init = Self::start` runs after construction.
+- `shutdown = Self::stop` runs when the registry shuts down, in reverse dependency order.
 
 Without the macros, layers implement `ConstructLayer` and registries are built with
-`Registry::builder().with::<Users>().build()`, which reports dependency cycles as an error
+`Registry::builder().with::<Users>().build()`, which returns an error on dependency cycles
 instead of panicking.
 
-The crate documentation (`cargo doc -p plug --open`) explains everything in detail.
-Runnable examples are in [`plug/examples`](plug/examples):
+## Documentation and examples
+
+`cargo doc -p plug --open` shows the full documentation. The examples run with:
 
 ```bash
 cargo run -p plug --example simple
@@ -98,9 +98,9 @@ cargo run -p plug --example events
 
 ## Features of `plug`
 
-* `macro` (default): the `layer` and `registry!` macros
-* `logger`: a small `fern` based logger setup (`plug::logger::init()`)
+- `macro` (default) enables the `layer` and `registry!` macros.
+- `logger` enables a small `fern` based logger setup in `plug::logger`.
 
 ## Requirements
 
-Builds on stable Rust (edition 2024).
+`plug` builds on stable Rust with edition 2024.

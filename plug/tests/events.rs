@@ -100,7 +100,7 @@ fn concurrent_emitters_lose_nothing()
 
     let emitter = Arc::new(EventEmitter::<(usize, usize)>::new());
 
-    // Large enough for every event, so nothing has to be dropped even if the consumer falls behind
+    // Large enough that nothing is dropped if the consumer falls behind.
     let sub = Arc::new(emitter.subscribe_with_capacity(EMITTERS * EVENTS));
     let done = Arc::new(AtomicUsize::new(0));
 
@@ -179,8 +179,10 @@ fn concurrent_subscribe_and_emit()
                     let sub = emitter.subscribe();
                     emitter.emit(1);
 
-                    // A subscriber receives at least its own event
-                    assert!(drain(&sub).len() >= 1);
+                    assert!(
+                        !drain(&sub).is_empty(),
+                        "a subscriber receives at least its own event"
+                    );
                 }
             });
         }
@@ -228,7 +230,6 @@ fn layer_with_subscription_in_custom_registry()
     emitter.emit(Ping(40));
     emitter.emit(Ping(41));
 
-    // Only the listener takes part in dispatching, the emitter does not
     assert_eq!(vec![Ok(3)], reg.dispatch(&CountPings));
 
     let listener = reg.require::<Listener>();
@@ -303,7 +304,6 @@ fn recv_returns_none_once_the_emitter_is_gone()
         emitter.emit(2);
         drop(emitter);
 
-        // Queued events are still delivered, then `recv` stops blocking
         assert_eq!(vec![1, 2], receiver.join().unwrap());
     });
 

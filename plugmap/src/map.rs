@@ -1,6 +1,6 @@
 use crate::{
     iter::Iter,
-    table::{Bucket, MOVED, Node, Table, find_in_list},
+    table::{Bucket, MOVED, Node, Table},
 };
 use crossbeam_epoch::{self as epoch, Atomic, Guard as Pin, Owned, Shared};
 use keep::prelude::*;
@@ -18,18 +18,39 @@ use std::{
 
 /// A concurrent hash map optimized for reading.
 ///
-/// * Reads (`get`, `contains_key`, iteration) never lock and never wait for writers.
-/// * Writes (`insert`, `remove`) lock the single bucket they modify, so writes to
-///   different buckets run in parallel.
-/// * The map grows automatically (it never shrinks). Growing moves one bucket at a time,
-///   reads and writes keep working while the map is growing.
+/// * Reads never lock and never wait for writers.
+/// * Writes lock the single bucket they modify, so writes to different buckets run in parallel.
+/// * The map grows automatically and never shrinks. Reads and writes keep working while it grows.
 ///
-/// Values are handed out as `Guard<V>`, which stay valid even if the entry is removed or replaced.
+/// Values are returned as [`Guard<V>`], which stay valid after the entry was removed or replaced.
+/// Clones of a map share the same entries.
 ///
-/// Cloning a `PlugMap` creates another handle to the *same* map.
+/// # Examples
+///
+/// ```
+/// use plugmap::PlugMap;
+///
+/// let map = PlugMap::new();
+/// assert_eq!(None, map.insert("Gwen", 39));
+/// assert_eq!(Some(39), map.insert("Gwen", 40).map(|old| *old));
+///
+/// let clone = map.clone();
+/// std::thread::spawn(move || clone.remove("Gwen")).join().unwrap();
+/// assert!(map.is_empty());
+/// ```
+///
+/// [`Guard<V>`]: keep::Guard
 pub struct PlugMap<K, V, S = RandomState>
 {
     inner: Guard<Inner<K, V, S>>,
+}
+
+
+struct LockedBucket<'g, K, V>
+{
+    bucket: &'g Bucket<K, V>,
+    lock: MutexGuard<'g, ()>,
+    head: Shared<'g, Node<K, V>>,
 }
 
 
@@ -44,18 +65,16 @@ struct Inner<K, V, S>
 
 impl<K, V, S> PlugMap<K, V, S>
 {
-    /// The default capacity of a map is `2^DEFAULT_SIZE` buckets.
+    /// The default number of buckets is `2^DEFAULT_SIZE`.
     pub const DEFAULT_SIZE: usize = 4;
 
-    /// Returns the number of entries in the map.
-    ///
-    /// If the map is modified concurrently this is only a snapshot.
+    /// Returns the number of entries, which is only a snapshot while the map is modified concurrently.
     pub fn len(&self) -> usize
     {
         self.inner.len.load(Ordering::Acquire)
     }
 
-    /// Returns true if the map contains no entries
+    /// Returns `true` if the map contains no entries.
     pub fn is_empty(&self) -> bool
     {
         self.len() == 0
@@ -69,13 +88,13 @@ where
     V: Send + Sync + 'static,
     S: BuildHasher,
 {
-    /// Creates a new PlugMap with a capacity of `2^size` buckets and a `BuildHasher` provided by the caller.
+    /// Creates an empty map with `2^size` buckets that uses `hasher`.
     pub fn new_with_hasher(size: usize, hasher: S) -> Self
     {
         Self::with_buckets(1 << size.max(Self::DEFAULT_SIZE), hasher)
     }
 
-    /// Creates a new PlugMap that can hold at least `capacity` entries without growing.
+    /// Creates an empty map that holds at least `capacity` entries without growing and uses `hasher`.
     pub fn with_capacity_and_hasher(capacity: usize, hasher: S) -> Self
     {
         let buckets = (capacity.saturating_mul(4) / 3 + 1)
@@ -97,7 +116,7 @@ where
         }
     }
 
-    /// Returns the value associated with `key`, or `None` if no such value exists.
+    /// Returns the value of `key`, or `None` if the map does not contain `key`.
     pub fn get<Q>(&self, key: &Q) -> Option<Guard<V>>
     where
         K: Borrow<Q>,
@@ -107,7 +126,7 @@ where
         self.find(key, &pin).map(|node| node.value.clone())
     }
 
-    /// Returns true if the map contains a value for `key`
+    /// Returns `true` if the map contains `key`.
     pub fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -117,19 +136,17 @@ where
         self.find(key, &pin).is_some()
     }
 
-    /// Inserts a new key-value pair into the map or updates an existing one.
+    /// Inserts `val` for `key` and returns the previous value of `key`.
     ///
-    /// Returns the old value if `key` was already present. In that case the
-    /// key already stored in the map is kept and `key` is dropped.
+    /// If the map already contains `key`, the stored key is kept and `key` is dropped.
     pub fn insert(&self, key: K, val: impl Into<Guard<V>>) -> Option<Guard<V>>
     {
         let value = val.into();
         let hash = self.hash(&key);
         let pin = epoch::pin();
 
-        let (bucket, lock, head) = self.lock_bucket(hash, &pin);
+        let LockedBucket { bucket, lock, head } = self.lock_bucket(hash, &pin);
 
-        // Update an existing entry by replacing its node
         let mut link = &bucket.head;
         let mut current = head;
 
@@ -147,7 +164,7 @@ where
                 link.store(replacement, Ordering::Release);
                 let old = node.value.clone();
 
-                // SAFETY: the node is unlinked, readers that still see it are pinned
+                // SAFETY: the node is unlinked, readers that still see it are pinned.
                 unsafe { pin.defer_destroy(current) };
                 return Some(old);
             }
@@ -156,7 +173,6 @@ where
             current = node.next.load(Ordering::Acquire, &pin);
         }
 
-        // Insert a new entry at the head of the bucket
         let node = Owned::new(Node {
             hash,
             key: Guard::new(key),
@@ -172,7 +188,7 @@ where
         None
     }
 
-    /// Removes the entry for `key` from the map and returns its value.
+    /// Removes `key` and returns its value.
     pub fn remove<Q>(&self, key: &Q) -> Option<Guard<V>>
     where
         K: Borrow<Q>,
@@ -181,7 +197,11 @@ where
         let hash = self.hash(key);
         let pin = epoch::pin();
 
-        let (bucket, _lock, head) = self.lock_bucket(hash, &pin);
+        let LockedBucket {
+            bucket,
+            lock: _lock,
+            head,
+        } = self.lock_bucket(hash, &pin);
 
         let mut link = &bucket.head;
         let mut current = head;
@@ -193,7 +213,7 @@ where
                 link.store(node.next.load(Ordering::Acquire, &pin), Ordering::Release);
                 let old = node.value.clone();
 
-                // SAFETY: the node is unlinked, readers that still see it are pinned
+                // SAFETY: the node is unlinked, readers that still see it are pinned.
                 unsafe { pin.defer_destroy(current) };
                 self.inner.len.fetch_sub(1, Ordering::AcqRel);
                 return Some(old);
@@ -215,11 +235,11 @@ where
     #[inline]
     fn current_table<'g>(&self, pin: &'g Pin) -> &'g Table<K, V>
     {
-        // SAFETY: the table pointer is never null and old tables are freed deferred
+        // SAFETY: the table is never null and old tables are freed deferred.
         unsafe { self.inner.table.load(Ordering::Acquire, pin).deref() }
     }
 
-    /// Finds the node of `key` without locking
+    /// Finds the node of `key` without locking.
     fn find<'g, Q>(&self, key: &Q, pin: &'g Pin) -> Option<&'g Node<K, V>>
     where
         K: Borrow<Q>,
@@ -227,30 +247,31 @@ where
     {
         let hash = self.hash(key);
         let mut table = self.current_table(pin);
+        let mut current = table.bucket(hash).head.load(Ordering::Acquire, pin);
 
-        loop
+        while current.tag() == MOVED
         {
-            let head = table.bucket(hash).head.load(Ordering::Acquire, pin);
+            // SAFETY: a moved bucket was observed.
+            table = unsafe { table.next(pin) };
+            current = table.bucket(hash).head.load(Ordering::Acquire, pin);
+        }
 
-            if head.tag() == MOVED
+        // SAFETY: nodes reachable while pinned are only freed deferred.
+        while let Some(node) = unsafe { current.as_ref() }
+        {
+            if node.hash == hash && (*node.key).borrow() == key
             {
-                // SAFETY: a moved bucket was observed
-                table = unsafe { table.next(pin) };
-                continue;
+                return Some(node);
             }
 
-            return find_in_list(head, hash, key, pin);
+            current = node.next.load(Ordering::Acquire, pin);
         }
+
+        None
     }
 
-    /// Locks the bucket `hash` belongs to, following moved buckets into newer tables.
-    ///
-    /// Returns the bucket, its lock and its head (loaded while locked).
-    fn lock_bucket<'g>(
-        &self,
-        hash: u64,
-        pin: &'g Pin,
-    ) -> (&'g Bucket<K, V>, MutexGuard<'g, ()>, Shared<'g, Node<K, V>>)
+    /// Locks the bucket of `hash` in the newest table and returns it with its lock and head.
+    fn lock_bucket<'g>(&self, hash: u64, pin: &'g Pin) -> LockedBucket<'g, K, V>
     {
         let mut table = self.current_table(pin);
 
@@ -262,19 +283,18 @@ where
 
             if head.tag() != MOVED
             {
-                return (bucket, lock, head);
+                return LockedBucket { bucket, lock, head };
             }
 
-            // SAFETY: a moved bucket was observed
+            // SAFETY: a moved bucket was observed.
             table = unsafe { table.next(pin) };
         }
     }
 
-    /// Grows the table if it is too full.
+    /// Doubles the table if it is more than 75% full.
     ///
-    /// Only one thread grows the table at a time. Other writers do not wait for it:
-    /// they keep writing into buckets that have not been moved yet, or into the new
-    /// table if their bucket was already moved.
+    /// Only one thread grows the table at a time. Other writers keep writing into buckets that
+    /// were not moved yet, or into the new table.
     fn grow_if_needed(&self, pin: &Pin)
     {
         loop
@@ -284,14 +304,13 @@ where
                 Ok(lock) => lock,
                 Err(TryLockError::Poisoned(e)) => e.into_inner(),
 
-                // Another thread is growing the table, it re-checks the size when it is done.
+                // The growing thread re-checks the size when it is done.
                 Err(TryLockError::WouldBlock) => return,
             };
 
             let old_shared = self.inner.table.load(Ordering::Acquire, pin);
             let old = unsafe { old_shared.deref() };
 
-            // Grow at a load factor of 75%
             let capacity = old.capacity();
             if self.len() <= (capacity >> 1) + (capacity >> 2)
             {
@@ -301,88 +320,95 @@ where
             let new_shared = Owned::new(Table::new(capacity * 2)).into_shared(pin);
             let new = unsafe { new_shared.deref() };
 
-            // Publish the new table before the first bucket is marked as moved
+            // Published before the first bucket is marked as moved.
             old.next.store(new_shared, Ordering::Release);
 
             for bucket in old.buckets()
             {
-                Self::move_bucket(bucket, new, pin);
+                let _lock = bucket.lock();
+                let head = bucket.head.load(Ordering::Acquire, pin);
+
+                // Others only use the target buckets once `bucket` is marked as moved,
+                // so they can be filled without locking.
+                let mut current = head;
+                while let Some(node) = unsafe { current.as_ref() }
+                {
+                    let target = new.bucket(node.hash);
+
+                    let copy = Owned::new(Node {
+                        hash: node.hash,
+                        key: node.key.clone(),
+                        value: node.value.clone(),
+                        next: Atomic::from(target.head.load(Ordering::Relaxed, pin)),
+                    });
+
+                    target.head.store(copy, Ordering::Release);
+                    current = node.next.load(Ordering::Acquire, pin);
+                }
+
+                bucket
+                    .head
+                    .store(Shared::null().with_tag(MOVED), Ordering::Release);
+
+                let mut current = head;
+                while let Some(node) = unsafe { current.as_ref() }
+                {
+                    let next = node.next.load(Ordering::Acquire, pin);
+                    // SAFETY: the node is unlinked, readers that still see it are pinned.
+                    unsafe { pin.defer_destroy(current) };
+                    current = next;
+                }
             }
 
             self.inner.table.store(new_shared, Ordering::Release);
 
-            // SAFETY: the old table is no longer reachable from the map,
-            // threads that still use it are pinned. All of its buckets were moved
-            // so dropping it does not free any nodes.
+            // SAFETY: the old table is unreachable and all of its buckets were moved,
+            // so dropping it frees no nodes.
             unsafe { pin.defer_destroy(old_shared) };
         }
     }
 
-    /// Copies all nodes of `bucket` into `new` and marks `bucket` as moved.
-    fn move_bucket(bucket: &Bucket<K, V>, new: &Table<K, V>, pin: &Pin)
-    {
-        let _lock = bucket.lock();
-        let head = bucket.head.load(Ordering::Acquire, pin);
-
-        // The target buckets in `new` are only used by others once `bucket` is marked
-        // as moved, so they can be filled without locking.
-        let mut current = head;
-        while let Some(node) = unsafe { current.as_ref() }
-        {
-            let target = new.bucket(node.hash);
-
-            let copy = Owned::new(Node {
-                hash: node.hash,
-                key: node.key.clone(),
-                value: node.value.clone(),
-                next: Atomic::from(target.head.load(Ordering::Relaxed, pin)),
-            });
-
-            target.head.store(copy, Ordering::Release);
-            current = node.next.load(Ordering::Acquire, pin);
-        }
-
-        bucket
-            .head
-            .store(Shared::null().with_tag(MOVED), Ordering::Release);
-
-        // Free the old nodes once no reader can see them anymore
-        let mut current = head;
-        while let Some(node) = unsafe { current.as_ref() }
-        {
-            let next = node.next.load(Ordering::Acquire, pin);
-            unsafe { pin.defer_destroy(current) };
-            current = next;
-        }
-    }
-
-    /// Returns an iterator over all entries of the map.
+    /// Returns an iterator over all entries.
     ///
-    /// The iterator is weakly consistent: it never returns an entry twice and returns every
-    /// entry that was in the map during the whole iteration. Entries inserted or removed
-    /// during the iteration may or may not be returned.
+    /// The iterator is weakly consistent: it returns every entry that is in the map during the
+    /// whole iteration exactly once. Entries inserted or removed meanwhile may be missing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use plugmap::PlugMap;
+    ///
+    /// let map = PlugMap::new();
+    /// map.insert(1, "a");
+    /// map.insert(2, "b");
+    ///
+    /// let mut keys = Vec::new();
+    /// for (key, _value) in &map
+    /// {
+    ///     keys.push(*key);
+    /// }
+    /// keys.sort();
+    /// assert_eq!(vec![1, 2], keys);
+    /// ```
     pub fn iter(&self) -> Iter<K, V, S>
     {
         let pin = epoch::pin();
         Iter::new(self.clone(), self.current_table(&pin).capacity())
     }
 
-    /// Returns an iterator over all keys of the map. See [`PlugMap::iter`].
+    /// Returns an iterator over all keys, see [`PlugMap::iter`].
     pub fn keys(&self) -> impl Iterator<Item = Guard<K>> + use<K, V, S>
     {
         self.iter().map(|(key, _)| key)
     }
 
-    /// Returns an iterator over all values of the map. See [`PlugMap::iter`].
+    /// Returns an iterator over all values, see [`PlugMap::iter`].
     pub fn values(&self) -> impl Iterator<Item = Guard<V>> + use<K, V, S>
     {
         self.iter().map(|(_, value)| value)
     }
 
     /// Collects all entries whose bucket index in a table of `modulus` buckets is `class`.
-    ///
-    /// Used by the iterator: entries of one bucket of the table that existed when the
-    /// iteration started are always in the buckets `class + n * modulus` of newer tables.
     pub(crate) fn collect_class(
         &self,
         class: usize,
@@ -408,7 +434,7 @@ where
 
             if head.tag() == MOVED
             {
-                // SAFETY: a moved bucket was observed
+                // SAFETY: a moved bucket was observed.
                 let next = unsafe { table.next(pin) };
                 Self::collect_in(next, index, table.capacity(), out, pin);
                 continue;
@@ -430,7 +456,7 @@ where
     K: Hash + Eq + Send + Sync + 'static,
     V: Send + Sync + 'static,
 {
-    /// Creates an empty map
+    /// Creates an empty map.
     pub fn new() -> Self
     {
         Self::new_with_hasher(Self::DEFAULT_SIZE, RandomState::new())
@@ -446,7 +472,7 @@ where
 
 impl<K, V, S> Clone for PlugMap<K, V, S>
 {
-    /// Creates another handle to the same map
+    /// Creates another handle to the same map.
     fn clone(&self) -> Self
     {
         Self {
@@ -506,7 +532,6 @@ where
     V: Send + Sync + std::fmt::Debug + 'static,
     S: BuildHasher,
 {
-    /// Shows a snapshot of the entries (in no particular order)
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
     {
         f.debug_map().entries(self.iter()).finish()
@@ -518,8 +543,7 @@ impl<K, V, S> Drop for Inner<K, V, S>
 {
     fn drop(&mut self)
     {
-        // The last handle is gone, so no other thread can access the map anymore.
-        // A resize can not be in progress either (it runs while holding a handle).
+        // SAFETY: the last handle is gone, so no other thread accesses the map or resizes it.
         unsafe {
             let pin = epoch::unprotected();
             let table = self.table.load(Ordering::Acquire, pin);
@@ -528,7 +552,6 @@ impl<K, V, S> Drop for Inner<K, V, S>
             {
                 let mut current = bucket.head.load(Ordering::Acquire, pin).with_tag(0);
 
-                // Iterative, so long lists can not overflow the stack
                 while !current.is_null()
                 {
                     let node = current.into_owned();

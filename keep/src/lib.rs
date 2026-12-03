@@ -1,12 +1,12 @@
-//! Concurrently shared values without locks.
+//! Shares values between threads without locks.
 //!
-//! * [`Guard<T>`]: a reference counted handle to a value, similar to `Arc<T>`.
-//!   [`WeakGuard<T>`] is the weak counterpart (like `Weak<T>`).
-//! * [`Keep<T>`]: a cell holding a `Guard<T>` that many threads can read and replace
-//!   concurrently, similar to an atomically swappable `Arc<T>`.
+//! * [`Guard<T>`] is a reference counted handle like `Arc<T>`, [`WeakGuard<T>`] its weak
+//!   counterpart.
+//! * [`Keep<T>`] holds a value that many threads can read and replace concurrently. Reading
+//!   returns a guard that stays valid after the value was replaced, so readers and writers
+//!   never block each other.
 //!
-//! Reading a `Keep` returns a `Guard` to the current value. The guard stays valid no matter
-//! what happens to the keep afterwards, so readers never block writers and vice versa.
+//! # Examples
 //!
 //! ```
 //! use keep::prelude::*;
@@ -16,22 +16,18 @@
 //! let old = config.read();
 //! config.write(String::from("v2"));
 //!
-//! // The guard read before the write still sees the old value
 //! assert_eq!("v1", *old);
 //! assert_eq!("v2", *config.read());
 //!
-//! // Clones of a keep share the value
 //! let shared = config.clone();
 //! std::thread::spawn(move || shared.update(|v| format!("{v}!"))).join().unwrap();
 //! assert_eq!("v2!", *config.read());
 //! ```
-//!
-//! Values replaced in a `Keep` are reclaimed with a short delay using epoch based
-//! reclamation (`crossbeam-epoch`), see [`Keep`] and [`flush`].
 
-/// [`Guard<T>`] and [`WeakGuard<T>`]
+
+/// Contains [`Guard<T>`] and [`WeakGuard<T>`].
 pub mod guard;
-/// [`Keep<T>`]
+/// Contains [`Keep<T>`].
 pub mod keep;
 
 mod heap;
@@ -39,7 +35,7 @@ mod heap;
 pub use guard::{Guard, WeakGuard};
 pub use keep::Keep;
 
-/// All public types of this crate
+/// Contains all public types of this crate.
 pub mod prelude
 {
     pub use crate::guard::{Guard, WeakGuard};
@@ -47,12 +43,11 @@ pub mod prelude
 }
 
 
-/// Pushes reclamation of values replaced by `Keep::write`, `Keep::swap` and `Keep::cas` forward.
+/// Pushes the delayed release of values replaced in a [`Keep<T>`] forward.
 ///
-/// Replaced values are dropped with a delay (see [`Keep`]). Calling this is never required,
-/// reclamation happens automatically while keeps are in use. It can be useful in tests or before
-/// shutdown. One call does not guarantee that every replaced value has been dropped, since other
-/// threads may still be reading.
+/// Calling this is never required, releasing happens automatically while keeps are in use.
+/// It is useful in tests. One call does not guarantee that every replaced value was dropped,
+/// because other threads may still read them.
 pub fn flush()
 {
     crossbeam_epoch::pin().flush();

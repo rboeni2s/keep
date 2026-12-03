@@ -1,154 +1,126 @@
+//! Two layers, a fake database and a user service, used by two threads at once.
+
 use plug::prelude::*;
 use std::{thread, time::Duration};
 
 
-/// lets use just a usize as user id.
-/// I'll typedef it as `UserID` to make the code
-/// using it easier to read.
-type UserID = usize;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct UserId(usize);
 
 
-/// Example User data. Each user just has a name :)
 struct User
 {
     name: String,
 }
 
 
-/// A "fake database" service.
-///
-/// In order to not complicate this example with a real database connection
-/// this service will use a hashmap to emulate a database.
+/// Emulates a database with a hash map.
 #[layer]
-struct FakeDB
+struct FakeDb
 {
-    // Fields without attribute are initialized with `Default::default()`
-    map: PlugMap<UserID, User>,
+    // Fields without attribute are initialized with `Default::default()`.
+    users: PlugMap<UserId, User>,
 }
 
 
-impl FakeDB
+impl FakeDb
 {
-    /// Adds a new user into the fake database
-    fn insert_user(&self, id: UserID, user: User)
+    fn insert_user(&self, id: UserId, user: User)
     {
-        self.map.insert(id, user);
+        self.users.insert(id, user);
     }
 
-    /// Tries to fetch a user from the fake database
-    fn fetch_user(&self, id: UserID) -> Option<Guard<User>>
+    fn fetch_user(&self, id: UserId) -> Option<Guard<User>>
     {
-        self.map.get(&id)
+        self.users.get(&id)
     }
 }
 
 
-/// This is a fake user service.
-///
-/// This service is able to register new users and search for existing ones.
+/// Registers users and looks them up.
 #[layer]
-struct FakeUserService
+struct UserService
 {
-    // Fields of type `Layer<T>` are dependencies, they are taken from the registry
-    db: Layer<FakeDB>,
+    // Fields of type `Layer<T>` are dependencies, which the registry constructs first.
+    db: Layer<FakeDb>,
 
     #[value = Keep::new(0)]
-    next_id: Keep<UserID>,
+    next_id: Keep<usize>,
 }
 
 
-impl FakeUserService
+impl UserService
 {
-    /// Registers a new user
-    fn register_user(&self, name: &str)
+    fn register_user(&self, name: &str) -> UserId
     {
-        // Get the next user id and increase it by one (atomically, so this is thread-safe)
-        let id = *self.next_id.update(|id| id + 1);
+        let id = UserId(*self.next_id.update(|id| id + 1));
 
-        // Create the new user...
-        let user = User {
-            name: name.to_string(),
-        };
-
-        // ...and store it!
-        self.db.insert_user(id, user);
+        self.db.insert_user(
+            id,
+            User {
+                name: name.to_string(),
+            },
+        );
+        id
     }
 
-    /// Tries to get the username of the user with the userid`id`
-    fn get_username(&self, id: UserID) -> Option<String>
+    fn username(&self, id: UserId) -> Option<String>
     {
-        self.db.fetch_user(id).map(|f| f.name.clone())
+        let user = self.db.fetch_user(id)?;
+        Some(user.name.clone())
     }
 }
 
 
 fn main()
 {
-    // This is the registry that will manage our two services.
-    // `FakeDB` is a dependency of `FakeUserService`, so it is added automatically.
-    let registry = registry![FakeUserService];
+    // `FakeDb` is constructed as well, because `UserService` depends on it.
+    let registry = registry![UserService];
 
-    // Lets construct a hypothetical scenario where one thread (worker_a)
-    // waits for a user named "Test" and another thread (worker_b), that sleeps for
-    // a few seconds and then creates a few users. I'll have this be two different threads,
-    // just to demonstrate ability of plug's layered service system to work concurrently.
-
-    // spawn worker_a
     let reg = registry.clone();
-    let worker_a = thread::spawn(move || worker_a_task(reg));
+    let waiter = thread::spawn(move || wait_for_user(reg));
 
-    // spawn worker_b
     let reg = registry.clone();
-    let worker_b = thread::spawn(move || worker_b_task(reg));
+    let registrar = thread::spawn(move || register_users(reg));
 
-    // Wait for both threads to finish
-    let _ = worker_a.join();
-    let _ = worker_b.join();
+    waiter.join().unwrap();
+    registrar.join().unwrap();
 
-    println!("Both workers are finished!!!");
+    println!("Both workers are finished!");
 }
 
 
-/// This is the task that worker a will perform
-fn worker_a_task(reg: Registry)
+fn wait_for_user(reg: Registry)
 {
     println!("A: Waiting for user 'Test' to be registered");
 
-    // Get a handle the the instance of the fake user service.
-    let user_service = reg.require::<FakeUserService>();
+    let users = reg.require::<UserService>();
 
     loop
     {
-        // Check if a user with an id of 2 exists and is named "Test"
-        if let Some(username) = user_service.get_username(2)
-            && username == "Test"
+        if users.username(UserId(2)).as_deref() == Some("Test")
         {
             println!("A: The user 'Test' was registered with id 2");
-            break;
+            return;
         }
 
-        // Sleep to avoid wasting cpu...
         thread::sleep(Duration::from_millis(200));
     }
 }
 
 
-/// This is the task that worker b will perform
-fn worker_b_task(reg: Registry)
+fn register_users(reg: Registry)
 {
-    // Sleep 4 seconds
     for i in (1..=4).rev()
     {
         println!("B: Zzz... {i}");
         thread::sleep(Duration::from_secs(1));
     }
 
-    println!("B: Registering 3 users NotTest, tseT and Test right now!!");
+    println!("B: Registering the users NotTest, tseT and Test");
 
-    // Get a handle the the instance of the fake user service.
-    let user_service = reg.require::<FakeUserService>();
-
-    user_service.register_user("NotTest");
-    user_service.register_user("tseT");
-    user_service.register_user("Test");
+    let users = reg.require::<UserService>();
+    users.register_user("NotTest");
+    users.register_user("tseT");
+    users.register_user("Test");
 }

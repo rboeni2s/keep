@@ -9,9 +9,13 @@ use std::any::{TypeId, type_name};
 type ConstructorFn<E, Err, Res> = Box<dyn Fn(&Registry<E, Err, Res>)>;
 
 
-/// A layer (service) that can be constructed by a [`RegistryBuilder`](crate::builder::RegistryBuilder).
+/// A layer that a [`RegistryBuilder`] can construct.
 ///
-/// Usually implemented by the [`layer`](crate::prelude::layer) macro. A manual implementation:
+/// Usually implemented by the [`layer`] macro. The type parameters are the types of the
+/// [`Registry`] the layer is constructed in. A layer that works in every registry implements
+/// `ConstructLayer<E, Err, Res>` for all `E`, `Err` and `Res`.
+///
+/// # Examples
 ///
 /// ```
 /// use plug::prelude::*;
@@ -35,7 +39,6 @@ type ConstructorFn<E, Err, Res> = Box<dyn Fn(&Registry<E, Err, Res>)>;
 /// {
 ///     fn construct(reg: &Registry) -> Self
 ///     {
-///         // `Db` is a dependency, so it was constructed before
 ///         Users { db: reg.require() }
 ///     }
 ///
@@ -49,39 +52,37 @@ type ConstructorFn<E, Err, Res> = Box<dyn Fn(&Registry<E, Err, Res>)>;
 /// assert!(reg.contains::<Db>());
 /// ```
 ///
-/// The type parameters are the types of the registry the layer is constructed in
-/// (see [`Registry`]). A layer that works in every registry implements
-/// `ConstructLayer<E, Err, Res>` for all `E`, `Err` and `Res`.
+/// [`RegistryBuilder`]: crate::builder::RegistryBuilder
+/// [`layer`]: crate::prelude::layer
 pub trait ConstructLayer<E = NoDispatch, Err = (), Res = ()>:
     Send + Sync + Sized + 'static
 {
-    /// Constructs the layer. All layers returned by `deps()` are already in `reg`.
+    /// Constructs the layer. All layers returned by `deps` are already in `reg`.
     fn construct(reg: &Registry<E, Err, Res>) -> Self;
 
-    /// The layers this layer depends on
+    /// Returns the layers this layer depends on.
     fn deps() -> Vec<LayerInfo<E, Err, Res>>
     {
         vec![]
     }
 
-    /// The function that handles events dispatched by the registry (`Registry::dispatch`).
+    /// Returns the function that handles the events of `Registry::dispatch`.
     ///
-    /// By default a layer does not take part in dispatching. To receive events return
-    /// e.g. `Some(Self::dispatch)` for a layer that implements `Dispatch`.
+    /// By default a layer does not receive events. A layer implementing [`Dispatch`] opts in
+    /// by returning `Some(Self::dispatch)`.
+    ///
+    /// [`Dispatch`]: crate::dispatch::Dispatch
     fn dispatcher() -> Option<DispatchFn<Self, E, Err, Res>>
     {
         None
     }
 
-    /// Called when the registry shuts down (see `Registry::shutdown`).
-    ///
-    /// Layers are shut down in reverse dependency order: when this is called,
-    /// all layers depending on this layer were already shut down.
+    /// Runs when the registry shuts down, after all layers depending on this layer shut down.
     fn on_shutdown(&self) {}
 }
 
 
-/// Helper functions for all [`ConstructLayer`] implementations.
+/// Provides helper functions for all [`ConstructLayer`] implementations.
 pub trait ConstructLayerEx<E, Err, Res>: ConstructLayer<E, Err, Res>
 {
     /// Returns the [`LayerInfo`] of this layer, e.g. to list it in another layer's `deps()`.
@@ -98,13 +99,13 @@ pub trait ConstructLayerEx<E, Err, Res>: ConstructLayer<E, Err, Res>
 impl<T, E, Err, Res> ConstructLayerEx<E, Err, Res> for T where T: ConstructLayer<E, Err, Res> {}
 
 
-/// Describes how to construct a layer and which layers it depends on.
+/// Describes how a layer is constructed and which layers it depends on.
 pub struct LayerInfo<E = NoDispatch, Err = (), Res = ()>
 {
     type_id: TypeId,
     name: &'static str,
 
-    /// Evaluated lazily: evaluating it eagerly would recurse forever on dependency cycles
+    /// Evaluated lazily, because evaluating it eagerly recurses forever on dependency cycles.
     deps: fn() -> Vec<Self>,
     constructor: Guard<ConstructorFn<E, Err, Res>>,
 }
@@ -130,7 +131,7 @@ where
     Err: 'static,
     Res: 'static,
 {
-    /// Describes the layer `T`, same as `T::info()`
+    /// Describes the layer `T`, same as `T::info()`.
     pub fn new<T: ConstructLayer<E, Err, Res>>() -> Self
     {
         let constructor: ConstructorFn<E, Err, Res> = Box::new(|reg: &Registry<E, Err, Res>| {
@@ -168,7 +169,7 @@ impl<E, Err, Res> LayerInfo<E, Err, Res>
         self.type_id
     }
 
-    /// The type name of the layer
+    /// Returns the type name of the layer.
     pub fn name(&self) -> &'static str
     {
         self.name

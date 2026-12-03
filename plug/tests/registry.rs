@@ -91,7 +91,6 @@ fn only_dispatching_layers_receive_events()
     reg.insert_dispatching(Counter(AtomicUsize::new(0)));
     reg.insert(Config("does not dispatch"));
 
-    // Any closure without captures can be used as dispatcher
     reg.insert_with_dispatcher(Rejecting, Some(|_, event| Err(format!("rejected {event}"))));
 
     let mut results = reg.dispatch(&5);
@@ -385,7 +384,6 @@ mod lifecycle
     #[test]
     fn hooks_run_in_dependency_order()
     {
-        // Shutdown when the registry is dropped
         let reg = registry![Api];
         assert!(reg.require::<Db>().started);
         drop(reg);
@@ -395,7 +393,6 @@ mod lifecycle
             std::mem::take(&mut *LOG.lock().unwrap())
         );
 
-        // Explicit shutdown removes the layers and runs the hooks only once
         let reg = registry![Api];
         reg.shutdown();
         assert!(reg.is_empty());
@@ -445,11 +442,9 @@ mod registry_ref
         let counter = reg.require::<Counter>();
         drop(reg);
 
-        // The weak handle does not keep the registry alive
         assert!(!weak.is_alive());
         assert!(weak.get::<Counter>().is_none());
 
-        // Layers handed out before stay valid
         assert_eq!(1, counter.0.load(Ordering::SeqCst));
         assert!(!RegistryRef::default().is_alive());
     }
@@ -485,7 +480,6 @@ mod registry_ref
         {
             fn simple_dispatch(&self, _event: &Tick)
             {
-                // `Counter` is not a dependency, it is looked up lazily
                 if let Some(counter) = self.registry.get::<Counter>()
                 {
                     counter.0.fetch_add(1, Ordering::SeqCst);

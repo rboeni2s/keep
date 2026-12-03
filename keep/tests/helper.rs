@@ -44,10 +44,7 @@ impl DropChecker
         self.0.load(Ordering::Acquire)
     }
 
-    /// Waits until the number of live values reaches `expected`.
-    ///
-    /// Values replaced in a `Keep<T>` are reclaimed with a delay,
-    /// this drives the reclamation until it happened (or gives up).
+    /// Drives the delayed reclamation until `expected` values are alive (or gives up).
     pub fn eventually(&self, expected: usize) -> usize
     {
         for _ in 0..100_000

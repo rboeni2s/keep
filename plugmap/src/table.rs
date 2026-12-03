@@ -1,198 +1,138 @@
-use crate::{
-    PlugMap,
-    entry::{Entry, EntryNode},
+use crossbeam_epoch::{Atomic, Guard as Pin, Shared};
+use keep::Guard;
+use std::{
+    borrow::Borrow,
+    sync::{Mutex, MutexGuard, atomic::Ordering},
 };
-use keep::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 
-pub struct Table<Key, Val>
+/// Tag of a bucket head that was moved to the next (bigger) table during a resize.
+///
+/// A moved bucket is empty, its entries have to be looked up in `Table::next`.
+pub(crate) const MOVED: usize = 1;
+
+
+/// A single entry of the map.
+///
+/// Nodes are immutable once they were published. Updating an entry replaces its node.
+pub(crate) struct Node<K, V>
 {
-    size: usize,
-    capacity: usize,
-    entry_count: AtomicUsize,
-    entries: Box<[Keep<Entry<Key, Val>>]>,
+    pub hash: u64,
+    pub key: Guard<K>,
+    pub value: Guard<V>,
+    pub next: Atomic<Node<K, V>>,
 }
 
 
-impl<Key, Val> Table<Key, Val>
-where
-    Key: Eq + Send + Sync + 'static,
-    Val: Send + Sync + 'static,
+/// A bucket is a linked list of nodes.
+///
+/// * Readers traverse the list without locking (protected by an epoch pin).
+/// * Writers modify the list only while holding `lock`.
+pub(crate) struct Bucket<K, V>
 {
-    pub fn new(size: usize) -> Self
+    pub head: Atomic<Node<K, V>>,
+    lock: Mutex<()>,
+}
+
+
+impl<K, V> Bucket<K, V>
+{
+    /// Locks the bucket for writing
+    pub fn lock(&self) -> MutexGuard<'_, ()>
     {
-        // assert that the table has at least 16 entries.
-        let size = size.max(PlugMap::<Key, Val>::DEFAULT_SIZE);
+        // The lock protects no data itself, so a poisoned lock can be used as usual:
+        // writers only change the list through single atomic stores.
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
-        let mut entries = Box::new_uninit_slice(1 << size);
 
-        for entry in &mut entries
-        {
-            entry.write(Keep::new(Entry::Empty));
-        }
+pub(crate) struct Table<K, V>
+{
+    buckets: Box<[Bucket<K, V>]>,
+
+    /// The table this table is being resized into. Set before the first bucket is moved.
+    pub next: Atomic<Table<K, V>>,
+}
+
+
+impl<K, V> Table<K, V>
+{
+    /// Creates a table with `capacity` buckets. `capacity` must be a power of two.
+    pub fn new(capacity: usize) -> Self
+    {
+        debug_assert!(capacity.is_power_of_two());
+
+        let buckets = (0..capacity)
+            .map(|_| Bucket {
+                head: Atomic::null(),
+                lock: Mutex::new(()),
+            })
+            .collect();
 
         Self {
-            size,
-            capacity: 1 << size,
-            entry_count: AtomicUsize::new(0),
-            entries: unsafe { entries.assume_init() },
+            buckets,
+            next: Atomic::null(),
         }
-    }
-
-    /// Creates a table with double the capacity
-    #[inline]
-    pub fn new_bigger(&self) -> Self
-    {
-        Self::new(self.size + 1)
     }
 
     #[inline]
     pub fn capacity(&self) -> usize
     {
-        self.capacity
+        self.buckets.len()
     }
 
-    pub fn remove(&self, key: &Key, hash: u64) -> Option<Keep<Val>>
+    #[inline]
+    pub fn bucket(&self, hash: u64) -> &Bucket<K, V>
     {
-        let entry = self.entry_of(hash);
-
-        loop
-        {
-            let entry_guard = entry.read();
-
-            match &*entry_guard
-            {
-                Entry::Empty => return None,
-
-                Entry::Head(keep) =>
-                {
-                    todo!()
-                }
-            }
-        }
+        &self.buckets[hash as usize & (self.capacity() - 1)]
     }
 
-    pub fn get(&self, key: &Key, hash: u64) -> Option<Guard<Val>>
+    #[inline]
+    pub fn bucket_at(&self, index: usize) -> &Bucket<K, V>
     {
-        self.entry_of(hash).read().search(key)
+        &self.buckets[index]
     }
 
-    pub fn insert(&self, entry_node: EntryNode<Key, Val>) -> (Option<Guard<Val>>, bool)
+    #[inline]
+    pub fn buckets(&self) -> &[Bucket<K, V>]
     {
-        let entry = self.entry_of(entry_node.hash());
-        let entry_node = Keep::new(entry_node);
-
-        loop
-        {
-            let entry_guard = entry.read();
-
-            match &*entry_guard
-            {
-                Entry::Empty =>
-                {
-                    if entry
-                        .cas(&entry_guard, Entry::Head(entry_node.clone()))
-                        .is_ok()
-                    {
-                        let entry_count = self.entry_count.fetch_add(1, Ordering::SeqCst) + 1;
-                        return (None, self.resize_needed_up(entry_count));
-                    }
-                }
-
-                Entry::Head(keep) =>
-                {
-                    match keep.read().update(&entry_node)
-                    {
-                        Some(old) => return (Some(old), false),
-                        None =>
-                        {
-                            let entry_count = self.entry_count.fetch_add(1, Ordering::SeqCst) + 1;
-                            return (None, self.resize_needed_up(entry_count));
-                        }
-                    }
-                }
-            }
-        }
+        &self.buckets
     }
 
-    /// Checks if the map needs to be resized up.
+    /// Returns the table moved buckets of this table can be found in.
     ///
-    /// This function assumes a power of two capacity greater than 2^2.
+    /// # Safety
+    /// Must only be called after observing a moved bucket of this table (with `Acquire`).
     #[inline]
-    fn resize_needed_up(&self, entry_count: usize) -> bool
+    pub unsafe fn next<'g>(&self, pin: &'g Pin) -> &'g Table<K, V>
     {
-        /*
-        This checks if entry_count is at least 75% of self.capacity.
-        the expression at the return position of this function can be read like this,
-        assuming self.capacity is a power of two greater than 2^2
-
-        let half_capacity = self.capacity >> 1;
-        let quarter_capacity = self.capacity >> 2;
-        let percent_75_capacity = half_capacity + quarter_capacity;
-        entry_count >= percent_75_capacity
-        */
-
-        entry_count > (self.capacity >> 1) + (self.capacity >> 2)
-    }
-
-    #[inline]
-    fn index_of(&self, hash: u64) -> usize
-    {
-        hash as usize & ((1 << self.size) - 1)
-    }
-
-    #[inline]
-    fn entry_at(&self, index: usize) -> &Keep<Entry<Key, Val>>
-    {
-        &self.entries[index]
-    }
-
-    #[inline]
-    fn entry_of(&self, hash: u64) -> &Keep<Entry<Key, Val>>
-    {
-        &self.entries[self.index_of(hash)]
-    }
-
-    #[inline]
-    pub fn entries(&self) -> &[Keep<Entry<Key, Val>>]
-    {
-        &self.entries
+        unsafe { self.next.load(Ordering::Acquire, pin).deref() }
     }
 }
 
 
-pub struct TableIter<Key, Val>
-{
-    pub(crate) table: Guard<Table<Key, Val>>,
-    pub(crate) index: usize,
-    pub(crate) bin_buffer: Vec<Guard<Val>>,
-}
-
-
-impl<Key, Val> Iterator for TableIter<Key, Val>
+/// Searches `key` in the bucket list starting at `head`.
+pub(crate) fn find_in_list<'g, K, V, Q>(
+    mut current: Shared<'g, Node<K, V>>,
+    hash: u64,
+    key: &Q,
+    pin: &'g Pin,
+) -> Option<&'g Node<K, V>>
 where
-    Key: Eq + Send + Sync + 'static,
-    Val: Send + Sync + 'static,
+    K: Borrow<Q>,
+    Q: Eq + ?Sized,
 {
-    type Item = Guard<Val>;
-
-    fn next(&mut self) -> Option<Self::Item>
+    // SAFETY: nodes reachable while pinned are only freed deferred
+    while let Some(node) = unsafe { current.as_ref() }
     {
-        loop
+        if node.hash == hash && (*node.key).borrow() == key
         {
-            // get the next item from the bin buffer, if available
-            if let Some(item) = self.bin_buffer.pop()
-            {
-                // return one item from the current bin buffer
-                return Some(item);
-            }
-
-            // if no item is available in the current buffer:
-            // load the next bin into the bin_buffer and advance the bin index,
-            // return None if all bins have been visited.
-            self.bin_buffer = self.table.entries.get(self.index)?.read().buffered();
-            self.index += 1;
+            return Some(node);
         }
+
+        current = node.next.load(Ordering::Acquire, pin);
     }
+
+    None
 }

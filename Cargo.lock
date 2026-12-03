@@ -1741,6 +1741,7 @@ dependencies = [
 name = "plugmap"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-epoch",
  "keep",
 ]
 

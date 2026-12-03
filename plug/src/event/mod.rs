@@ -1,8 +1,7 @@
-use crate::prelude::{ConstructLayer, LayerDispatch, Registry};
+use crate::prelude::{ConstructLayer, Registry};
 use crossbeam_queue::ArrayQueue;
 use keep::prelude::*;
 use std::{
-    marker::PhantomData,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
@@ -44,19 +43,15 @@ impl<E> Queue<E>
 /// * Each subscriber queues a limited number of events (its capacity, [`DEFAULT_CAPACITY`] by default).
 ///   If a subscriber's queue is full, its oldest event is dropped to make room for the new one and
 ///   the subscriber's missed counter is increased (see [`EventSubscriber::take_missed`]).
-///
-/// The `Err` and `Res` parameters only exist so that an emitter can be stored in a
-/// `Registry<_, Err, Res>`, they do not affect the emitter itself.
-pub struct EventEmitter<E, Err = (), Res = ()>
+pub struct EventEmitter<E>
 {
     /// Copy-on-write list of all subscriber queues.
     /// Subscribing is rare and emitting is frequent, so `emit` only has to read a snapshot.
     subscribers: Keep<Vec<Guard<Queue<E>>>>,
-    _phantom: PhantomData<fn() -> (Err, Res)>,
 }
 
 
-impl<E, Err, Res> EventEmitter<E, Err, Res>
+impl<E> EventEmitter<E>
 where
     E: Send + Sync + 'static,
 {
@@ -65,7 +60,6 @@ where
     {
         Self {
             subscribers: Keep::new(Vec::new()),
-            _phantom: PhantomData,
         }
     }
 
@@ -170,7 +164,7 @@ where
 }
 
 
-impl<E, Err, Res> Default for EventEmitter<E, Err, Res>
+impl<E> Default for EventEmitter<E>
 where
     E: Send + Sync + 'static,
 {
@@ -240,13 +234,10 @@ impl<E> Drop for EventSubscriber<E>
 }
 
 
-impl<E, D, Err, Res> ConstructLayer<D, Err, Res> for EventEmitter<E, Err, Res>
+/// An emitter can be part of any registry. It does not take part in dispatching.
+impl<E, D, Err, Res> ConstructLayer<D, Err, Res> for EventEmitter<E>
 where
     E: Send + Sync + 'static,
-    D: 'static,
-    Err: 'static,
-    Res: 'static,
-    EventEmitter<E, Err, Res>: LayerDispatch<D, Error = Err, Response = Res>,
 {
     fn construct(_registry: &Registry<D, Err, Res>) -> Self
     {

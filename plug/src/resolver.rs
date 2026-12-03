@@ -4,7 +4,11 @@ use crate::{
     prelude::{ConstructLayer, ConstructLayerEx},
     registry::Registry,
 };
-use std::{any::TypeId, collections::HashSet, hash::Hash};
+use std::{
+    any::TypeId,
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 
 struct Ctx<E, Err, Res>
@@ -14,40 +18,11 @@ struct Ctx<E, Err, Res>
 }
 
 
-impl<E, Err, Res> Eq for Ctx<E, Err, Res> {}
-impl<E, Err, Res> PartialEq for Ctx<E, Err, Res>
-{
-    fn eq(&self, other: &Self) -> bool
-    {
-        self.layer.id() == other.layer.id()
-    }
-}
-
-
-impl<E, Err, Res> Hash for Ctx<E, Err, Res>
-{
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H)
-    {
-        self.layer.id().hash(state);
-    }
-}
-
-
-impl<E, Err, Res> Ctx<E, Err, Res>
-{
-    fn new(layer: LayerContext<E, Err, Res>) -> Self
-    {
-        Self {
-            deps: layer.deps().iter().map(|ctx| ctx.id()).collect(),
-            layer,
-        }
-    }
-}
-
-
 pub struct Resolver<E = NoDispatch, Err = (), Res = ()>
 {
+    /// Every layer that has to be constructed, each one exactly once
     layers: Vec<Ctx<E, Err, Res>>,
+    collected: HashSet<TypeId>,
 }
 
 
@@ -59,7 +34,10 @@ where
 {
     pub fn new() -> Self
     {
-        Resolver { layers: Vec::new() }
+        Resolver {
+            layers: Vec::new(),
+            collected: HashSet::new(),
+        }
     }
 
     pub fn add_ctx<L: ConstructLayer<E, Err, Res>>(mut self) -> Self
@@ -68,26 +46,40 @@ where
         self
     }
 
+    /// Adds `layer` and all of its (transitive) dependencies.
+    ///
+    /// Every layer is only visited once, so dependency cycles do not recurse forever.
     fn collect_deps(&mut self, layer: LayerContext<E, Err, Res>)
     {
-        for dep in layer.deps()
+        if !self.collected.insert(layer.id())
         {
-            self.collect_deps(dep.clone());
+            return;
         }
 
-        self.layers.push(Ctx::new(layer));
+        let deps = layer.deps();
+
+        self.layers.push(Ctx {
+            deps: deps.iter().map(|dep| dep.id()).collect(),
+            layer,
+        });
+
+        for dep in deps
+        {
+            self.collect_deps(dep);
+        }
     }
 
-    pub fn build_reg(mut self) -> Option<Registry<E, Err, Res>>
+    /// Constructs all added layers (and their dependencies) in dependency order.
+    ///
+    /// Fails if the dependencies of the layers form a cycle.
+    pub fn build_reg(self) -> Result<Registry<E, Err, Res>, ResolveError>
     {
         // This is not a very efficient algorithm, but it does not need to be because
         // it should only run at registry instantiation which is not performance critical.
 
         let reg = Registry::new();
 
-        let mut clean_layers = HashSet::<&mut _>::from_iter(self.layers.iter_mut())
-            .drain()
-            .collect::<Vec<_>>();
+        let mut clean_layers = self.layers;
 
 
         loop
@@ -108,7 +100,7 @@ where
                 Some(index) =>
                 {
                     // Remove the resolved layer from the other layers
-                    let resolved_layer = clean_layers.remove(index).layer.clone();
+                    let resolved_layer = clean_layers.remove(index).layer;
                     let dep = resolved_layer.id();
 
                     // Remove the resolved layer from the other layers dependencies
@@ -125,10 +117,10 @@ where
                 {
                     if clean_layers.is_empty()
                     {
-                        return Some(reg);
+                        return Ok(reg);
                     }
 
-                    return None;
+                    return Err(ResolveError::new(&clean_layers));
                 }
             }
         }
@@ -147,3 +139,81 @@ where
         Self::new()
     }
 }
+
+
+/// The dependencies of some layers could not be resolved because they form a cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveError
+{
+    cycle: Vec<&'static str>,
+    unresolved: Vec<&'static str>,
+}
+
+
+impl ResolveError
+{
+    /// Creates the error from the layers that could not be resolved.
+    ///
+    /// Every unresolved layer still has at least one unresolved dependency
+    /// (otherwise it would have been resolved), so following dependencies
+    /// from any of them always leads into a cycle.
+    fn new<E, Err, Res>(unresolved: &[Ctx<E, Err, Res>]) -> Self
+    {
+        let layers = unresolved
+            .iter()
+            .map(|ctx| (ctx.layer.id(), (ctx.layer.name(), &ctx.deps)))
+            .collect::<HashMap<_, _>>();
+
+        let mut path = vec![unresolved[0].layer.id()];
+
+        let cycle = loop
+        {
+            let (_, deps) = layers[path.last().unwrap()];
+            let next = *deps
+                .iter()
+                .find(|dep| layers.contains_key(dep))
+                .expect("unresolved layer without unresolved dependencies");
+
+            if let Some(start) = path.iter().position(|id| *id == next)
+            {
+                break path[start..]
+                    .iter()
+                    .chain([&next])
+                    .map(|id| layers[id].0)
+                    .collect();
+            }
+
+            path.push(next);
+        };
+
+        let mut unresolved = layers.values().map(|(name, _)| *name).collect::<Vec<_>>();
+        unresolved.sort_unstable();
+
+        Self { cycle, unresolved }
+    }
+
+    /// The type names of the layers that form the cycle. The first layer is repeated at the end.
+    pub fn cycle(&self) -> &[&'static str]
+    {
+        &self.cycle
+    }
+
+    /// The type names of all layers that could not be constructed
+    /// (the cycle and everything depending on it).
+    pub fn unresolved(&self) -> &[&'static str]
+    {
+        &self.unresolved
+    }
+}
+
+
+impl fmt::Display for ResolveError
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        write!(f, "dependency cycle between layers: {}", self.cycle.join(" -> "))
+    }
+}
+
+
+impl std::error::Error for ResolveError {}

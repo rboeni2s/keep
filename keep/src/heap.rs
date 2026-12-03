@@ -8,10 +8,6 @@ use std::{
 ///
 /// This is the shared allocation behind every `Guard<T>`. It is an internal type:
 /// all reference counting goes through `Guard<T>` and `Keep<T>`.
-///
-/// `repr(C)` keeps `ref_count` at offset 0 and `data` right behind it for every `T`.
-/// plug's `Registry::get` currently relies on this layout.
-#[repr(C)]
 pub(crate) struct HeapRc<T>
 {
     ref_count: AtomicUsize,

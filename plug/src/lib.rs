@@ -13,11 +13,11 @@ pub use proc_layer;
 
 pub mod prelude
 {
-    pub use crate::dispatch::{LayerDispatch, NoDispatch, SimpleDispatch};
+    pub use crate::dispatch::{DispatchFn, LayerDispatch, NoDispatch, SimpleDispatch};
     pub use crate::event::{EventEmitter, EventSubscriber};
     pub use crate::layer_context::{ConstructLayer, ConstructLayerEx, LayerContext};
     pub use crate::registry::{Layer, Registry};
-    pub use crate::resolver::Resolver;
+    pub use crate::resolver::{ResolveError, Resolver};
     pub use keep::prelude::Guard;
 
     #[cfg(feature = "macro")]
@@ -61,9 +61,9 @@ mod tests
     {
         print!("\n");
         let reg = Registry::new();
-        reg.insert(Cat("Fleur"));
+        reg.insert_dispatching(Cat("Fleur"));
         reg.get_unchecked::<Cat>().meow();
-        reg.dispatch(&"Sleep".to_string());
+        assert_eq!(vec![Ok(())], reg.dispatch(&"Sleep".to_string()));
     }
 
     #[test]
@@ -86,7 +86,7 @@ mod tests
         });
 
         let t1 = thread::spawn(move || {
-            reg_clone.insert(Cat("Dimensional Fleur"));
+            reg_clone.insert_dispatching(Cat("Dimensional Fleur"));
             reg_clone.dispatch(&"Wormhole".into());
         });
 
@@ -140,7 +140,7 @@ mod tests
     #[test]
     fn no_dispatch_reg()
     {
-        let reg = Registry::new();
+        let reg: Registry = Registry::new();
         reg.insert(String::from("Test"));
         // reg.dispatch(..); // this can never work, because a value of NoDispatch cannot be constructed
         assert_eq!("Test", &**reg.get_unchecked::<String>())
@@ -161,18 +161,23 @@ mod tests
             }
         }
 
-        impl<T: Display> ConstructLayer<T> for A
+        impl<T: Display + 'static> ConstructLayer<T> for A
         {
             fn construct(_registry: &Registry<T, (), ()>) -> Self
             {
                 Self("Gwen")
+            }
+
+            fn dispatcher() -> Option<DispatchFn<Self, T, (), ()>>
+            {
+                Some(<Self as LayerDispatch<T>>::layer_dispatch)
             }
         }
 
         let reg = Resolver::new().add_ctx::<A>().build_reg().unwrap();
 
         print!("\n");
-        reg.dispatch(&"Scissors out !!!");
+        assert_eq!(vec![Ok(())], reg.dispatch(&"Scissors out !!!"));
     }
 
     #[cfg(feature = "macro")]
@@ -202,7 +207,8 @@ mod tests
 
         impl SimpleDispatch<Action> for Chogath {}
 
-        #[proc_layer::service]
+        // Only Gwen takes part in dispatching
+        #[proc_layer::service(dispatch)]
         struct Gwen<Action>
         {
             #[layer]
@@ -233,6 +239,6 @@ mod tests
         let reg = proc_layer::build_reg!(Gwen, Chogath);
 
         print!("\n");
-        reg.dispatch(&Action::Fight);
+        assert_eq!(1, reg.dispatch(&Action::Fight).len());
     }
 }

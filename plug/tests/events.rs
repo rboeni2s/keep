@@ -186,7 +186,8 @@ fn concurrent_subscribe_and_emit()
 }
 
 
-/// `#[event(..)]` fields work in registries with custom `Err`/`Res` types.
+/// `#[event(..)]` fields work in registries with custom event, `Err` and `Res` types,
+/// without having to implement anything for `EventEmitter`.
 #[cfg(feature = "macro")]
 #[test]
 fn service_with_event_in_custom_registry()
@@ -194,42 +195,33 @@ fn service_with_event_in_custom_registry()
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Ping(u32);
 
-    struct Action;
+    struct CountPings;
 
-    // Every layer of a `Registry<Action, String, u32>` has to dispatch `Action`s
-    impl<E: Send + Sync + 'static> LayerDispatch<Action> for EventEmitter<E, String, u32>
-    {
-        type Error = String;
-        type Response = u32;
-
-        fn layer_dispatch(&self, _event: &Action) -> Result<u32, String>
-        {
-            Ok(0)
-        }
-    }
-
-    #[service]
-    struct Listener<Action, String, u32>
+    #[service(dispatch)]
+    struct Listener<CountPings, String, u32>
     {
         #[event(Ping)]
         pings: EventSubscriber<Ping>,
     }
 
-    impl LayerDispatch<Action> for Listener
+    impl LayerDispatch<CountPings> for Listener
     {
         type Error = String;
         type Response = u32;
 
-        fn layer_dispatch(&self, _event: &Action) -> Result<u32, String>
+        fn layer_dispatch(&self, _event: &CountPings) -> Result<u32, String>
         {
             Ok(self.pings.len() as u32)
         }
     }
 
     let reg = build_reg!(Listener);
-    reg.get_unchecked::<EventEmitter<Ping, String, u32>>()
-        .emit(Ping(39));
+    let emitter = reg.get_unchecked::<EventEmitter<Ping>>();
+    emitter.emit(Ping(39));
+    emitter.emit(Ping(40));
 
+    // Only the listener takes part in dispatching, the emitter does not
+    assert_eq!(vec![Ok(2)], reg.dispatch(&CountPings));
     assert_eq!(Some(Ping(39)), reg.get_unchecked::<Listener>().pings.pop().map(|p| *p));
 }
 

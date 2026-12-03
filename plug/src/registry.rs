@@ -1,20 +1,37 @@
-use crate::dispatch::{LayerDispatch, NoDispatch};
+use crate::dispatch::{DispatchFn, LayerDispatch, NoDispatch};
 use keep::Guard;
 use plugmap::PlugMap;
-use std::any::TypeId;
+use std::any::{Any, TypeId, type_name};
 
 
-pub type Layer<T> = Guard<Box<T>>;
+/// A handle to a layer stored in a registry
+pub type Layer<T> = Guard<T>;
 
 
-/// How layers are stored inside of the registry
-pub(crate) type DynLayer<E, Err, Res> =
-    Box<dyn LayerDispatch<E, Error = Err, Response = Res> + Send + Sync>;
+/// A type erased dispatch function bound to a specific layer
+type ErasedDispatch<E, Err, Res> = Box<dyn Fn(&E) -> Result<Res, Err> + Send + Sync>;
 
 
+/// A layer stored in the registry
+struct Entry<E, Err, Res>
+{
+    /// Always a `Layer<T>` where `T` is the type the entry is stored under
+    layer: Box<dyn Any + Send + Sync>,
+
+    /// `None` if the layer does not take part in dispatching
+    dispatch: Option<ErasedDispatch<E, Err, Res>>,
+}
+
+
+/// Stores one layer (service) per type.
+///
+/// * Layers are looked up by their type (`get::<T>()`).
+/// * Layers can optionally receive events of type `E` through [`Registry::dispatch`].
+///
+/// Cloning a registry creates another handle to the *same* registry.
 pub struct Registry<E = NoDispatch, Err = (), Res = ()>
 {
-    map: PlugMap<TypeId, DynLayer<E, Err, Res>>,
+    map: PlugMap<TypeId, Entry<E, Err, Res>>,
 }
 
 
@@ -42,57 +59,100 @@ where
         }
     }
 
-    pub fn insert<T>(&self, layer: T)
+    /// Inserts `layer`. The layer does not receive dispatched events.
+    ///
+    /// Returns the layer of the same type that was replaced, if there was one.
+    pub fn insert<T>(&self, layer: T) -> Option<Layer<T>>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.insert_with_dispatcher(layer, None)
+    }
+
+    /// Inserts `layer`, which receives dispatched events through its `LayerDispatch` implementation.
+    ///
+    /// Returns the layer of the same type that was replaced, if there was one.
+    pub fn insert_dispatching<T>(&self, layer: T) -> Option<Layer<T>>
     where
         T: LayerDispatch<E, Error = Err, Response = Res> + Send + Sync + 'static,
     {
-        let layer: DynLayer<E, Err, Res> = Box::new(layer);
-        self.map.insert(TypeId::of::<T>(), layer);
+        self.insert_with_dispatcher(layer, Some(T::layer_dispatch))
     }
 
-    pub fn get<T>(&self) -> Option<Layer<T>>
+    /// Inserts `layer`. If `dispatcher` is `Some`, it is called with the layer for every dispatched event.
+    ///
+    /// Returns the layer of the same type that was replaced, if there was one.
+    pub fn insert_with_dispatcher<T>(
+        &self,
+        layer: T,
+        dispatcher: Option<DispatchFn<T, E, Err, Res>>,
+    ) -> Option<Layer<T>>
     where
-        T: LayerDispatch<E, Error = Err, Response = Res> + 'static,
+        T: Send + Sync + 'static,
     {
-        // TODO: This transmute relies on the memory layout of `Box<dyn ..>` and frees
-        //       the layer with a wrong layout if a `Layer<T>` outlives its registry entry.
-        //       Replace it with a proper downcast.
-        self.map.get(&TypeId::of::<T>()).map(|f| unsafe {
-            std::mem::transmute::<Guard<DynLayer<E, Err, Res>>, Guard<Box<T>>>(f)
+        let layer = Layer::new(layer);
+
+        let dispatch = dispatcher.map(|dispatcher| {
+            let layer = layer.clone();
+            Box::new(move |event: &E| dispatcher(&layer, event)) as ErasedDispatch<E, Err, Res>
+        });
+
+        let entry = Entry {
+            layer: Box::new(layer),
+            dispatch,
+        };
+
+        self.map
+            .insert(TypeId::of::<T>(), entry)
+            .map(|old| Self::downcast(&old))
+    }
+
+    /// Returns the layer of type `T`, or `None` if the registry does not contain such a layer.
+    pub fn get<T: 'static>(&self) -> Option<Layer<T>>
+    {
+        self.map
+            .get(&TypeId::of::<T>())
+            .map(|entry| Self::downcast(&entry))
+    }
+
+    /// Returns the layer of type `T`.
+    ///
+    /// # Panics
+    /// Panics if the registry does not contain a layer of type `T`.
+    pub fn get_unchecked<T: 'static>(&self) -> Layer<T>
+    {
+        self.get().unwrap_or_else(|| {
+            panic!(
+                "the layer `{}` is not present in the registry",
+                type_name::<T>()
+            )
         })
     }
 
-    pub fn get_unchecked<T>(&self) -> Layer<T>
-    where
-        T: LayerDispatch<E, Error = Err, Response = Res> + 'static,
+    /// Returns true if the registry contains a layer of type `T`
+    pub fn contains<T: 'static>(&self) -> bool
     {
-        self.get::<T>().expect("Layer was not present in map")
+        self.map.contains_key(&TypeId::of::<T>())
     }
 
-    /// Inserts a boxed layer into the registry
+    /// Sends `event` to all layers that take part in dispatching and returns their results.
     ///
-    /// # Safety
-    /// The caller must ensure that `type_id` matches the actual TypeId of the
-    /// boxed type of `layer`.
-    pub unsafe fn insert_by(
-        &self,
-        layer: DynLayer<E, Err, Res>,
-        type_id: TypeId,
-    )
-    {
-        self.map.insert(type_id, layer);
-    }
-
+    /// The order of the results is unspecified.
     pub fn dispatch(&self, event: &E) -> Vec<Result<Res, Err>>
     {
-        let mut results = vec![];
+        self.map
+            .values()
+            .filter_map(|entry| entry.dispatch.as_ref().map(|dispatch| dispatch(event)))
+            .collect()
+    }
 
-        for layer in &self.map
-        {
-            results.push(layer.as_ref().as_ref().layer_dispatch(event));
-        }
-
-        results
+    fn downcast<T: 'static>(entry: &Entry<E, Err, Res>) -> Layer<T>
+    {
+        entry
+            .layer
+            .downcast_ref::<Layer<T>>()
+            .expect("registry entry does not match the type it is stored under")
+            .clone()
     }
 }
 

@@ -274,51 +274,75 @@ impl ToTokens for DataInitializer
 }
 
 
-/// Returns the `Err` and `Res` types of the registry a service is built for.
+/// Returns the `E`, `Err` and `Res` types of the registry a service is built for.
 ///
-/// The generics of a service struct are the generics of its registry: `<E, Err = (), Res = ()>`.
-fn registry_err_res(generics: &Option<Generics>) -> (proc_macro2::TokenStream, proc_macro2::TokenStream)
+/// The generics of a service struct are the generics of its registry: `<E = NoDispatch, Err = (), Res = ()>`.
+fn registry_types(
+    generics: &Option<Generics>,
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream, proc_macro2::TokenStream)
 {
     let mut args = generics
         .iter()
         .flat_map(|g| g.args.iter())
-        .skip(1)
         .map(|arg| arg.to_token_stream());
 
+    let event = args.next().unwrap_or(quote! {NoDispatch});
     let err = args.next().unwrap_or(quote! {()});
     let res = args.next().unwrap_or(quote! {()});
-    (err, res)
+    (event, err, res)
 }
 
 
-struct EventInitializer
-{
-    field: EventField,
-    err: proc_macro2::TokenStream,
-    res: proc_macro2::TokenStream,
-}
-
-
+struct EventInitializer(EventField);
 impl ToTokens for EventInitializer
 {
     fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream)
     {
-        let EventInitializer {
-            field: EventField { event, ident, .. },
-            err,
-            res,
-        } = self;
+        let EventInitializer(EventField { event, ident, .. }) = self;
 
         tokens.extend(quote! {
-            #ident: reg.get_unchecked::<EventEmitter<#event, #err, #res>>().subscribe()
+            #ident: reg.get_unchecked::<EventEmitter<#event>>().subscribe()
         });
     }
 }
 
 
-#[proc_macro_attribute]
-pub fn service(_attr: TokenStream, input: TokenStream) -> TokenStream
+/// Arguments of the `#[service(..)]` attribute
+struct ServiceArgs
 {
+    /// `#[service(dispatch)]`: the service receives events dispatched by the
+    /// registry through its `LayerDispatch` implementation.
+    dispatch: bool,
+}
+
+
+impl Parse for ServiceArgs
+{
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self>
+    {
+        let mut args = Self { dispatch: false };
+
+        for arg in Punctuated::<syn::Ident, syn::Token![,]>::parse_terminated(input)?
+        {
+            if arg == "dispatch"
+            {
+                args.dispatch = true;
+            }
+            else
+            {
+                return Err(syn::Error::new(arg.span(), "unknown service argument, expected `dispatch`"));
+            }
+        }
+
+        Ok(args)
+    }
+}
+
+
+#[proc_macro_attribute]
+pub fn service(attr: TokenStream, input: TokenStream) -> TokenStream
+{
+    let args = syn::parse_macro_input!(attr as ServiceArgs);
     let layer_struct: LayerStruct = syn::parse(input).expect("Failed to parse layer struct");
 
     let layer_fields = layer_struct.layer_fields();
@@ -329,14 +353,9 @@ pub fn service(_attr: TokenStream, input: TokenStream) -> TokenStream
 
     let layer_field_names = layer_fields.iter().map(|l| l.ident.clone());
 
-    let (registry_err, registry_res) = registry_err_res(&layer_struct.generics);
     let event_fields = layer_struct.event_fields();
     let event_dep_names = event_fields.iter().map(|e| e.event.clone());
-    let event_fields = event_fields.iter().map(|e| EventInitializer {
-        field: (*e).clone(),
-        err: registry_err.clone(),
-        res: registry_res.clone(),
-    });
+    let event_fields = event_fields.iter().map(|e| EventInitializer((*e).clone()));
 
     let default_fields = layer_struct.default_fields();
     let data_fields = layer_struct.data_fields();
@@ -347,6 +366,17 @@ pub fn service(_attr: TokenStream, input: TokenStream) -> TokenStream
         generics,
         fields,
     } = &layer_struct;
+
+    let dispatcher = args.dispatch.then(|| {
+        let (event, err, res) = registry_types(generics);
+
+        quote! {
+            fn dispatcher() -> Option<DispatchFn<Self, #event, #err, #res>>
+            {
+                Some(<Self as LayerDispatch<#event>>::layer_dispatch)
+            }
+        }
+    });
 
 
     #[rustfmt::skip]
@@ -371,8 +401,10 @@ pub fn service(_attr: TokenStream, input: TokenStream) -> TokenStream
 
             fn deps() -> Vec<LayerContext #generics>
             {
-                vec![#(LayerContext::new::<#layer_field_deps>(),)* #(EventEmitter::<#event_dep_names, #registry_err, #registry_res>::ctx()),*]
+                vec![#(LayerContext::new::<#layer_field_deps>(),)* #(EventEmitter::<#event_dep_names>::ctx()),*]
             }
+
+            #dispatcher
         }
     }
     .into()
@@ -408,7 +440,7 @@ pub fn build_reg(attr: TokenStream) -> TokenStream
         Resolver::new()
         #attr
         .build_reg()
-        .expect("Failed to build registry")
+        .unwrap_or_else(|err| panic!("failed to build registry: {err}"))
     }
     .into()
 }

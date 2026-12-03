@@ -1,16 +1,24 @@
 use crate::prelude::{ConstructLayer, LayerDispatch, Registry};
-use crossbeam_queue::SegQueue;
+use crossbeam_queue::ArrayQueue;
 use keep::prelude::*;
 use std::{
     marker::PhantomData,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+
+/// The number of events a subscriber can queue if no capacity is given (see [`EventEmitter::subscribe`]).
+pub const DEFAULT_CAPACITY: usize = 1024;
 
 
 /// The event queue of a single subscriber.
 struct Queue<E>
 {
-    events: SegQueue<Guard<E>>,
+    /// Bounded queue, when it is full the oldest event is dropped.
+    events: ArrayQueue<Guard<E>>,
+
+    /// Number of events dropped because the queue was full.
+    missed: AtomicUsize,
 
     /// Set once the subscriber was dropped. Closed queues are no longer
     /// filled and are removed from the emitter's subscriber list.
@@ -32,8 +40,10 @@ impl<E> Queue<E>
 ///
 /// * Every subscriber receives every event emitted after its `subscribe()` call returned.
 /// * Events emitted by one thread are received in the order they were emitted.
-/// * There is no limit on the number of subscribers or queued events. Events are queued until the
-///   subscriber pops them (or is dropped), so a subscriber that never pops will grow indefinitely.
+/// * There is no limit on the number of subscribers.
+/// * Each subscriber queues a limited number of events (its capacity, [`DEFAULT_CAPACITY`] by default).
+///   If a subscriber's queue is full, its oldest event is dropped to make room for the new one and
+///   the subscriber's missed counter is increased (see [`EventSubscriber::take_missed`]).
 ///
 /// The `Err` and `Res` parameters only exist so that an emitter can be stored in a
 /// `Registry<_, Err, Res>`, they do not affect the emitter itself.
@@ -61,12 +71,27 @@ where
 
     /// Subscribes to this emitter.
     ///
-    /// The returned subscriber receives all events emitted after this call returned.
+    /// The returned subscriber receives all events emitted after this call returned
+    /// and can queue up to [`DEFAULT_CAPACITY`] events.
     /// Dropping the subscriber unsubscribes it.
     pub fn subscribe(&self) -> Guard<EventSubscriber<E>>
     {
+        self.subscribe_with_capacity(DEFAULT_CAPACITY)
+    }
+
+    /// Subscribes to this emitter with a queue that can hold up to `capacity` events.
+    ///
+    /// See [`EventEmitter::subscribe`].
+    ///
+    /// # Panics
+    /// Panics if `capacity` is zero.
+    pub fn subscribe_with_capacity(&self, capacity: usize) -> Guard<EventSubscriber<E>>
+    {
+        assert!(capacity > 0, "an event subscriber needs a capacity of at least 1");
+
         let queue = Guard::new(Queue {
-            events: SegQueue::new(),
+            events: ArrayQueue::new(capacity),
+            missed: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
         });
 
@@ -97,7 +122,11 @@ where
                 continue;
             }
 
-            queue.events.push(event.clone());
+            // A full queue drops its oldest event
+            if queue.events.force_push(event.clone()).is_some()
+            {
+                queue.missed.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         if found_closed
@@ -179,6 +208,21 @@ impl<E> EventSubscriber<E>
     pub fn len(&self) -> usize
     {
         self.queue.events.len()
+    }
+
+    /// Returns the maximum number of events this subscriber can queue
+    pub fn capacity(&self) -> usize
+    {
+        self.queue.events.capacity()
+    }
+
+    /// Returns the number of events that were dropped since the last call,
+    /// because they did not fit into the queue, and resets the count.
+    ///
+    /// A non-zero value means this subscriber does not pop its events fast enough.
+    pub fn take_missed(&self) -> usize
+    {
+        self.queue.missed.swap(0, Ordering::Relaxed)
     }
 }
 

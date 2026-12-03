@@ -97,7 +97,9 @@ fn concurrent_emitters_lose_nothing()
     const EVENTS: usize = 20_000;
 
     let emitter = Arc::new(EventEmitter::<(usize, usize)>::new());
-    let sub = emitter.subscribe();
+
+    // Large enough for every event, so nothing has to be dropped even if the consumer falls behind
+    let sub = emitter.subscribe_with_capacity(EMITTERS * EVENTS);
     let done = Arc::new(AtomicUsize::new(0));
 
     let consumer = {
@@ -150,6 +152,7 @@ fn concurrent_emitters_lose_nothing()
     }
 
     assert_eq!(EMITTERS * EVENTS, consumer.join().unwrap());
+    assert_eq!(0, sub.take_missed());
 }
 
 
@@ -158,7 +161,7 @@ fn concurrent_emitters_lose_nothing()
 fn concurrent_subscribe_and_emit()
 {
     let emitter = Arc::new(EventEmitter::<usize>::new());
-    let stable = emitter.subscribe();
+    let stable = emitter.subscribe_with_capacity(4 * 2_000);
 
     thread::scope(|s| {
         for _ in 0..4
@@ -228,4 +231,106 @@ fn service_with_event_in_custom_registry()
         .emit(Ping(39));
 
     assert_eq!(Some(Ping(39)), reg.get_unchecked::<Listener>().pings.pop().map(|p| *p));
+}
+
+
+#[test]
+fn default_capacity()
+{
+    let emitter = EventEmitter::<u8>::new();
+    assert_eq!(plug::event::DEFAULT_CAPACITY, emitter.subscribe().capacity());
+    assert_eq!(1024, plug::event::DEFAULT_CAPACITY);
+}
+
+
+#[test]
+#[should_panic]
+fn zero_capacity_panics()
+{
+    EventEmitter::<u8>::new().subscribe_with_capacity(0);
+}
+
+
+#[test]
+fn full_queue_drops_oldest_events()
+{
+    let emitter = EventEmitter::<u32>::new();
+    let small = emitter.subscribe_with_capacity(4);
+    let large = emitter.subscribe();
+
+    for i in 0..10
+    {
+        emitter.emit(i);
+    }
+
+    assert_eq!(4, small.len());
+    assert_eq!(6, small.take_missed());
+    assert_eq!(0, small.take_missed(), "take_missed() must reset the count");
+    assert_eq!(vec![6, 7, 8, 9], drain(&small));
+
+    // Other subscribers are not affected by a full queue
+    assert_eq!((0..10).collect::<Vec<_>>(), drain(&large));
+    assert_eq!(0, large.take_missed());
+}
+
+
+/// With a small queue and concurrent emitters every event is either received or
+/// counted as missed, and the events of each emitter still arrive in order.
+#[test]
+fn concurrent_overflow_is_accounted()
+{
+    const EMITTERS: usize = 4;
+    const EVENTS: usize = 20_000;
+
+    let emitter = Arc::new(EventEmitter::<(usize, usize)>::new());
+    let sub = emitter.subscribe_with_capacity(16);
+    let done = Arc::new(AtomicUsize::new(0));
+
+    let consumer = {
+        let sub = sub.clone();
+        let done = done.clone();
+
+        thread::spawn(move || {
+            let mut last: [Option<usize>; EMITTERS] = [None; EMITTERS];
+            let mut received = 0;
+
+            loop
+            {
+                let finished = done.load(Ordering::Acquire) == EMITTERS;
+
+                while let Some(event) = sub.pop()
+                {
+                    let (emitter, seq) = *event;
+                    assert!(last[emitter] < Some(seq), "events of emitter {emitter} out of order");
+                    last[emitter] = Some(seq);
+                    received += 1;
+                }
+
+                if finished
+                {
+                    return received;
+                }
+            }
+        })
+    };
+
+    thread::scope(|s| {
+        for id in 0..EMITTERS
+        {
+            let emitter = &emitter;
+            let done = &done;
+
+            s.spawn(move || {
+                for seq in 0..EVENTS
+                {
+                    emitter.emit((id, seq));
+                }
+
+                done.fetch_add(1, Ordering::Release);
+            });
+        }
+    });
+
+    let received = consumer.join().unwrap();
+    assert_eq!(EMITTERS * EVENTS, received + sub.take_missed());
 }

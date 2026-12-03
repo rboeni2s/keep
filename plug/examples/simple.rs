@@ -1,6 +1,4 @@
-use keep::{Guard, Keep};
 use plug::prelude::*;
-use plugmap::PlugMap;
 use std::{thread, time::Duration};
 
 
@@ -21,10 +19,10 @@ struct User
 ///
 /// In order to not complicate this example with a real database connection
 /// this service will use a hashmap to emulate a database.
-#[service]
+#[layer]
 struct FakeDB
 {
-    #[default]
+    // Fields without attribute are initialized with `Default::default()`
     map: PlugMap<UserID, User>,
 }
 
@@ -48,11 +46,11 @@ impl FakeDB
 /// This is a fake user service.
 ///
 /// This service is able to register new users and search for existing ones.
-#[service]
+#[layer]
 struct FakeUserService
 {
-    #[layer]
-    db: FakeDB,
+    // Fields of type `Layer<T>` are dependencies, they are taken from the registry
+    db: Layer<FakeDB>,
 
     #[value = Keep::new(0)]
     next_id: Keep<UserID>,
@@ -64,11 +62,8 @@ impl FakeUserService
     /// Registers a new user
     fn register_user(&self, name: &str)
     {
-        // Get the next user id and increase it by one.
-        //
-        // Btw: this is not thread-safe but will be enough for this example...
-        let id = *self.next_id.read();
-        self.next_id.write(id + 1);
+        // Get the next user id and increase it by one (atomically, so this is thread-safe)
+        let id = *self.next_id.update(|id| id + 1);
 
         // Create the new user...
         let user = User {
@@ -90,7 +85,8 @@ impl FakeUserService
 fn main()
 {
     // This is the registry that will manage our two services.
-    let registry = build_reg!(FakeUserService, FakeDB);
+    // `FakeDB` is a dependency of `FakeUserService`, so it is added automatically.
+    let registry = registry![FakeUserService];
 
     // Lets construct a hypothetical scenario where one thread (worker_a)
     // waits for a user named "Test" and another thread (worker_b), that sleeps for
@@ -119,17 +115,17 @@ fn worker_a_task(reg: Registry)
     println!("A: Waiting for user 'Test' to be registered");
 
     // Get a handle the the instance of the fake user service.
-    let user_service = reg.get_unchecked::<FakeUserService>();
+    let user_service = reg.require::<FakeUserService>();
 
     loop
     {
         // Check if a user with an id of 2 exists and is named "Test"
         if let Some(username) = user_service.get_username(2)
             && username == "Test"
-            {
-                println!("A: The user 'Test' was registered with id 2");
-                break;
-            }
+        {
+            println!("A: The user 'Test' was registered with id 2");
+            break;
+        }
 
         // Sleep to avoid wasting cpu...
         thread::sleep(Duration::from_millis(200));
@@ -150,7 +146,7 @@ fn worker_b_task(reg: Registry)
     println!("B: Registering 3 users NotTest, tseT and Test right now!!");
 
     // Get a handle the the instance of the fake user service.
-    let user_service = reg.get_unchecked::<FakeUserService>();
+    let user_service = reg.require::<FakeUserService>();
 
     user_service.register_user("NotTest");
     user_service.register_user("tseT");

@@ -14,6 +14,6 @@ proc_layer = {path = "proc_layer", optional=true}
 
 
 [features]
-default = ["macro", "logger"]
+default = ["macro"]
 macro = ["dep:proc_layer"]
 logger = ["dep:log", "dep:fern"]

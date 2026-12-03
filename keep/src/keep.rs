@@ -159,6 +159,24 @@ impl<T: Send + 'static> Keep<T>
         }
     }
 
+    /// Atomically replaces the current value with `f(current value)` and returns the previous value.
+    ///
+    /// If another thread changes the value concurrently, `f` is called again with the new value,
+    /// so `f` may be called more than once.
+    pub fn update<G: Into<Guard<T>>>(&self, mut f: impl FnMut(&T) -> G) -> Guard<T>
+    {
+        let mut current = self.read();
+
+        loop
+        {
+            match self.cas(&current, f(&current))
+            {
+                Ok(previous) => return previous,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// Releases the cell's reference to a value that was just replaced.
     ///
     /// Other threads may have loaded `ptr` in `read()` but not yet incremented its count,
@@ -198,6 +216,25 @@ impl<T, G: Into<Guard<T>>> From<G> for Keep<T>
             }),
             _phantom: PhantomData,
         }
+    }
+}
+
+
+impl<T: Default> Default for Keep<T>
+{
+    fn default() -> Self
+    {
+        Self::new(T::default())
+    }
+}
+
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Keep<T>
+{
+    /// Shows the current value
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
+    {
+        f.debug_tuple("Keep").field(&*self.read()).finish()
     }
 }
 

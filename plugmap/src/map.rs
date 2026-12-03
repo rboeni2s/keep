@@ -383,7 +383,12 @@ where
     ///
     /// Used by the iterator: entries of one bucket of the table that existed when the
     /// iteration started are always in the buckets `class + n * modulus` of newer tables.
-    pub(crate) fn collect_class(&self, class: usize, modulus: usize, out: &mut Vec<(Guard<K>, Guard<V>)>)
+    pub(crate) fn collect_class(
+        &self,
+        class: usize,
+        modulus: usize,
+        out: &mut Vec<(Guard<K>, Guard<V>)>,
+    )
     {
         let pin = epoch::pin();
         Self::collect_in(self.current_table(&pin), class, modulus, out, &pin);
@@ -491,6 +496,20 @@ where
     fn into_iter(self) -> Self::IntoIter
     {
         self.iter()
+    }
+}
+
+
+impl<K, V, S> std::fmt::Debug for PlugMap<K, V, S>
+where
+    K: Hash + Eq + Send + Sync + std::fmt::Debug + 'static,
+    V: Send + Sync + std::fmt::Debug + 'static,
+    S: BuildHasher,
+{
+    /// Shows a snapshot of the entries (in no particular order)
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
+    {
+        f.debug_map().entries(self.iter()).finish()
     }
 }
 

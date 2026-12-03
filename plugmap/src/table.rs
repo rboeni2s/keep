@@ -64,9 +64,11 @@ impl<K, V> Table<K, V>
         debug_assert!(capacity.is_power_of_two());
 
         let buckets = (0..capacity)
-            .map(|_| Bucket {
-                head: Atomic::null(),
-                lock: Mutex::new(()),
+            .map(|_| {
+                Bucket {
+                    head: Atomic::null(),
+                    lock: Mutex::new(()),
+                }
             })
             .collect();
 

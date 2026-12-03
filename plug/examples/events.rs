@@ -11,11 +11,11 @@ enum PlayerBtn
 
 
 /// Models a simple Mp3-Player
-#[service]
+#[layer]
 struct Mp3Player
 {
-    // Subscribe to all `PlayerBtn` events
-    #[event(PlayerBtn)]
+    // Fields of type `EventSubscriber<E>` subscribe to all `E` events.
+    // The number of queued events can be limited with `#[event(capacity = 16)]`.
     player_key_events: EventSubscriber<PlayerBtn>,
 }
 
@@ -26,7 +26,8 @@ impl Mp3Player
     fn dispatch_events(&self)
     {
         // Dispatch all of the queued events...
-        while let Some(event) = self.player_key_events.pop()
+        // (`recv()` and `recv_timeout()` would wait for events instead)
+        for event in self.player_key_events.drain()
         {
             println!("{event:?} was pressed!");
         }
@@ -35,12 +36,11 @@ impl Mp3Player
 
 
 /// Models a virtual human using the Mp3-Player
-#[service]
+#[layer]
 struct VirtualHuman
 {
     // Get a handle to the event emitter for `PlayerBtn` events
-    #[layer]
-    mp3_keys: EventEmitter<PlayerBtn>,
+    mp3_keys: Layer<EventEmitter<PlayerBtn>>,
 }
 
 
@@ -60,14 +60,14 @@ impl VirtualHuman
 fn main()
 {
     // Build the service registry
-    let reg = build_reg![Mp3Player, VirtualHuman];
+    let reg = registry![Mp3Player, VirtualHuman];
 
     // Press a few buttons
-    let human = reg.get_unchecked::<VirtualHuman>();
+    let human = reg.require::<VirtualHuman>();
     human.press_btn(PlayerBtn::Play);
     human.press_btn(PlayerBtn::Next);
     human.press_btn(PlayerBtn::Previous);
 
     // Now dispatch the events on the mp3 player
-    reg.get_unchecked::<Mp3Player>().dispatch_events();
+    reg.require::<Mp3Player>().dispatch_events();
 }

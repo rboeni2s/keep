@@ -45,7 +45,11 @@ impl Tracked
 
     fn get(&self) -> usize
     {
-        assert_eq!(Self::MAGIC, self.magic, "accessed a value that was already freed");
+        assert_eq!(
+            Self::MAGIC,
+            self.magic,
+            "accessed a value that was already freed"
+        );
         self.value
     }
 }
@@ -76,7 +80,10 @@ fn assert_all_dropped(live: &AtomicIsize)
         thread::yield_now();
     }
 
-    panic!("{} values were never dropped (leak)", live.load(Ordering::SeqCst));
+    panic!(
+        "{} values were never dropped (leak)",
+        live.load(Ordering::SeqCst)
+    );
 }
 
 
@@ -207,16 +214,16 @@ fn iteration()
         map.insert(i, i * 2);
     }
 
-    let entries = map
-        .iter()
-        .map(|(k, v)| (*k, *v))
-        .collect::<HashMap<_, _>>();
+    let entries = map.iter().map(|(k, v)| (*k, *v)).collect::<HashMap<_, _>>();
 
     assert_eq!(1000, entries.len());
     assert!(entries.iter().all(|(k, v)| *v == k * 2));
 
     assert_eq!(1000, map.keys().map(|k| *k).collect::<HashSet<_>>().len());
-    assert_eq!((0..1000).map(|i| i * 2).sum::<usize>(), map.values().map(|v| *v).sum());
+    assert_eq!(
+        (0..1000).map(|i| i * 2).sum::<usize>(),
+        map.values().map(|v| *v).sum()
+    );
     assert_eq!(1000, (&map).into_iter().count());
 }
 
@@ -435,7 +442,19 @@ fn iteration_during_growth()
                 assert!(seen.insert(*k), "key {} returned twice", *k);
             }
 
-            assert!((0..STABLE).all(|k| seen.contains(&k)), "a stable key was not returned");
+            assert!(
+                (0..STABLE).all(|k| seen.contains(&k)),
+                "a stable key was not returned"
+            );
         }
     });
+}
+
+
+#[test]
+fn debug_shows_entries()
+{
+    let map = PlugMap::new();
+    map.insert(1, "Gwen");
+    assert_eq!(r#"{1: "Gwen"}"#, format!("{map:?}"));
 }

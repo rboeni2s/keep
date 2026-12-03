@@ -71,3 +71,35 @@ fn guarded_write_does_not_drop()
     // The keep's own reference to the replaced value is released with a delay
     assert_eq!(0, drop_checker.eventually(0));
 }
+
+
+#[test]
+fn update_retries_until_it_wins()
+{
+    let keep = Keep::new(0usize);
+
+    std::thread::scope(|s| {
+        for _ in 0..8
+        {
+            s.spawn(|| {
+                for _ in 0..1000
+                {
+                    keep.update(|v| v + 1);
+                }
+            });
+        }
+    });
+
+    assert_eq!(8000, *keep.read());
+    assert_eq!(8000, *keep.update(|v| v * 2));
+    assert_eq!(16000, *keep.read());
+}
+
+
+#[test]
+fn keep_default_and_debug()
+{
+    let keep = Keep::<Vec<u8>>::default();
+    keep.write(vec![39]);
+    assert_eq!("Keep([39])", format!("{keep:?}"));
+}

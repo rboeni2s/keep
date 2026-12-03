@@ -1,4 +1,5 @@
 use plug::prelude::*;
+use std::time::Duration;
 use std::{
     sync::{
         Arc,
@@ -78,7 +79,8 @@ fn dropped_subscribers_unsubscribe()
     assert_eq!(1, emitter.subscriber_count());
     assert_eq!(10, live.load(Ordering::SeqCst));
 
-    while keep_sub.pop().is_some() {}
+    while keep_sub.pop().is_some()
+    {}
     assert_eq!(0, live.load(Ordering::SeqCst));
 
     // Emitting after the drop must not queue events for the dropped subscriber
@@ -99,7 +101,7 @@ fn concurrent_emitters_lose_nothing()
     let emitter = Arc::new(EventEmitter::<(usize, usize)>::new());
 
     // Large enough for every event, so nothing has to be dropped even if the consumer falls behind
-    let sub = emitter.subscribe_with_capacity(EMITTERS * EVENTS);
+    let sub = Arc::new(emitter.subscribe_with_capacity(EMITTERS * EVENTS));
     let done = Arc::new(AtomicUsize::new(0));
 
     let consumer = {
@@ -117,7 +119,10 @@ fn concurrent_emitters_lose_nothing()
                 while let Some(event) = sub.pop()
                 {
                     let (emitter, seq) = *event;
-                    assert_eq!(next[emitter], seq, "events of emitter {emitter} out of order");
+                    assert_eq!(
+                        next[emitter], seq,
+                        "events of emitter {emitter} out of order"
+                    );
                     next[emitter] += 1;
                     received += 1;
                 }
@@ -186,43 +191,142 @@ fn concurrent_subscribe_and_emit()
 }
 
 
-/// `#[event(..)]` fields work in registries with custom event, `Err` and `Res` types,
+/// Subscriptions work in registries with custom event, `Err` and `Res` types,
 /// without having to implement anything for `EventEmitter`.
 #[cfg(feature = "macro")]
 #[test]
-fn service_with_event_in_custom_registry()
+fn layer_with_subscription_in_custom_registry()
 {
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Ping(u32);
 
     struct CountPings;
 
-    #[service(dispatch)]
-    struct Listener<CountPings, String, u32>
+    #[layer(dispatch = CountPings, error = String, response = u32)]
+    struct Listener
     {
-        #[event(Ping)]
         pings: EventSubscriber<Ping>,
+
+        #[event(capacity = 2)]
+        few_pings: EventSubscriber<Ping>,
     }
 
-    impl LayerDispatch<CountPings> for Listener
+    impl Dispatch<CountPings> for Listener
     {
         type Error = String;
         type Response = u32;
 
-        fn layer_dispatch(&self, _event: &CountPings) -> Result<u32, String>
+        fn dispatch(&self, _event: &CountPings) -> Result<u32, String>
         {
             Ok(self.pings.len() as u32)
         }
     }
 
-    let reg = build_reg!(Listener);
-    let emitter = reg.get_unchecked::<EventEmitter<Ping>>();
+    let reg = registry![<CountPings, String, u32> Listener];
+    let emitter = reg.require::<EventEmitter<Ping>>();
     emitter.emit(Ping(39));
     emitter.emit(Ping(40));
+    emitter.emit(Ping(41));
 
     // Only the listener takes part in dispatching, the emitter does not
-    assert_eq!(vec![Ok(2)], reg.dispatch(&CountPings));
-    assert_eq!(Some(Ping(39)), reg.get_unchecked::<Listener>().pings.pop().map(|p| *p));
+    assert_eq!(vec![Ok(3)], reg.dispatch(&CountPings));
+
+    let listener = reg.require::<Listener>();
+    assert_eq!(Some(Ping(39)), listener.pings.pop().map(|p| *p));
+    assert_eq!(2, listener.few_pings.capacity());
+    assert_eq!(1, listener.few_pings.take_missed());
+}
+
+
+#[test]
+fn recv_waits_for_events()
+{
+    let emitter = EventEmitter::<usize>::new();
+    let sub = emitter.subscribe();
+
+    thread::scope(|s| {
+        let receiver = s.spawn(|| (0..1000).map(|_| *sub.recv().unwrap()).collect::<Vec<_>>());
+
+        for i in 0..1000
+        {
+            emitter.emit(i);
+
+            if i % 100 == 0
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        assert_eq!((0..1000).collect::<Vec<_>>(), receiver.join().unwrap());
+    });
+}
+
+
+#[test]
+fn recv_timeout_returns_none_without_events()
+{
+    let emitter = EventEmitter::<u8>::new();
+    let sub = emitter.subscribe();
+
+    let start = std::time::Instant::now();
+    assert_eq!(None, sub.recv_timeout(Duration::from_millis(20)));
+    assert!(start.elapsed() >= Duration::from_millis(20));
+
+    emitter.emit(39);
+    assert_eq!(
+        Some(39),
+        sub.recv_timeout(Duration::from_secs(10)).map(|e| *e)
+    );
+}
+
+
+#[test]
+fn recv_returns_none_once_the_emitter_is_gone()
+{
+    let emitter = EventEmitter::<u8>::new();
+    let sub = emitter.subscribe();
+    emitter.emit(1);
+
+    thread::scope(|s| {
+        let receiver = s.spawn(|| {
+            let mut received = Vec::new();
+
+            while let Some(event) = sub.recv()
+            {
+                received.push(*event);
+            }
+
+            received
+        });
+
+        thread::sleep(Duration::from_millis(20));
+        emitter.emit(2);
+        drop(emitter);
+
+        // Queued events are still delivered, then `recv` stops blocking
+        assert_eq!(vec![1, 2], receiver.join().unwrap());
+    });
+
+    assert!(!sub.is_connected());
+}
+
+
+#[test]
+fn drain_takes_queued_events()
+{
+    let emitter = EventEmitter::<u8>::new();
+    let sub = emitter.subscribe();
+
+    for i in 0..5
+    {
+        emitter.emit(i);
+    }
+
+    assert_eq!(
+        vec![0, 1, 2, 3, 4],
+        sub.drain().map(|e| *e).collect::<Vec<_>>()
+    );
+    assert!(sub.is_empty());
 }
 
 
@@ -230,7 +334,10 @@ fn service_with_event_in_custom_registry()
 fn default_capacity()
 {
     let emitter = EventEmitter::<u8>::new();
-    assert_eq!(plug::event::DEFAULT_CAPACITY, emitter.subscribe().capacity());
+    assert_eq!(
+        plug::event::DEFAULT_CAPACITY,
+        emitter.subscribe().capacity()
+    );
     assert_eq!(1024, plug::event::DEFAULT_CAPACITY);
 }
 
@@ -275,7 +382,7 @@ fn concurrent_overflow_is_accounted()
     const EVENTS: usize = 20_000;
 
     let emitter = Arc::new(EventEmitter::<(usize, usize)>::new());
-    let sub = emitter.subscribe_with_capacity(16);
+    let sub = Arc::new(emitter.subscribe_with_capacity(16));
     let done = Arc::new(AtomicUsize::new(0));
 
     let consumer = {
@@ -293,7 +400,10 @@ fn concurrent_overflow_is_accounted()
                 while let Some(event) = sub.pop()
                 {
                     let (emitter, seq) = *event;
-                    assert!(last[emitter] < Some(seq), "events of emitter {emitter} out of order");
+                    assert!(
+                        last[emitter] < Some(seq),
+                        "events of emitter {emitter} out of order"
+                    );
                     last[emitter] = Some(seq);
                     received += 1;
                 }

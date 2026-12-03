@@ -49,7 +49,11 @@ impl Tracked
 
     fn check(&self) -> usize
     {
-        assert_eq!(Self::MAGIC, self.magic, "accessed a value that was already freed");
+        assert_eq!(
+            Self::MAGIC,
+            self.magic,
+            "accessed a value that was already freed"
+        );
         self.value
     }
 }
@@ -179,7 +183,7 @@ fn cas_counter_is_exact()
                         {
                             Ok(old) =>
                             {
-                                assert!(old.compare(&current));
+                                assert!(old.ptr_eq(&current));
                                 break;
                             }
                             Err(actual) => current = actual,

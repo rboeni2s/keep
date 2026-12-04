@@ -1,6 +1,7 @@
 use crate::{
     builder::RegistryBuilder,
     dispatch::{Dispatch, DispatchFn, NoDispatch},
+    thread::{ThreadSet, thread_name},
 };
 use keep::{Guard, WeakGuard};
 use plugmap::PlugMap;
@@ -23,6 +24,7 @@ struct Entry<E, Err, Res>
     layer: Box<dyn Any + Send + Sync>,
     dispatch: Option<ErasedDispatch<E, Err, Res>>,
     shutdown: Option<Box<dyn Fn() + Send + Sync>>,
+    threads: ThreadSet,
 }
 
 
@@ -32,6 +34,7 @@ struct Entry<E, Err, Res>
 /// * Layers can receive events of type `E` through [`Registry::dispatch`].
 /// * Layers shut down in reverse insertion order, see [`Registry::shutdown`]. A registry built by
 ///   [`Registry::builder`] inserts every layer after its dependencies.
+/// * Layers can run threads that are joined when they shut down, see [`Registry::spawn`].
 ///
 /// Clones of a registry share the same layers.
 ///
@@ -172,6 +175,7 @@ where
             layer: Box::new(layer),
             dispatch,
             shutdown,
+            threads: ThreadSet::default(),
         };
 
         let type_id = TypeId::of::<T>();
@@ -218,6 +222,26 @@ where
         self.inner.map.contains_key(&TypeId::of::<T>())
     }
 
+    /// Calls `f` with the layer of type `T` on a new thread, which is joined when `T` shuts down.
+    ///
+    /// Returns `false` and does not call `f` if the registry does not contain `T` or `T` already
+    /// shuts down. See [`Threads`] for the details of shutting down.
+    ///
+    /// [`Threads`]: crate::thread::Threads
+    pub fn spawn<T, F>(&self, f: F) -> bool
+    where
+        T: Send + Sync + 'static,
+        F: FnOnce(&Layer<T>) + Send + 'static,
+    {
+        let Some(entry) = self.inner.map.get(&TypeId::of::<T>())
+        else
+        {
+            return false;
+        };
+
+        spawn_in_entry(&*entry.layer, &entry.threads, f)
+    }
+
     /// Returns the number of layers.
     pub fn len(&self) -> usize
     {
@@ -248,6 +272,9 @@ where
 
     /// Calls the shutdown hooks of all layers in reverse insertion order and removes the layers.
     ///
+    /// The threads of a layer are joined after its shutdown hook and before its dependencies shut
+    /// down. Threads spawned by a layer must end on their own, see [`Threads`].
+    ///
     /// Removed layers are released with a short delay, like values replaced in a [`Keep<T>`].
     /// Dependencies are never dropped before the layers depending on them.
     ///
@@ -255,6 +282,7 @@ where
     /// calling this is only necessary if layers keep the registry alive.
     ///
     /// [`Keep<T>`]: keep::Keep
+    /// [`Threads`]: crate::thread::Threads
     pub fn shutdown(&self)
     {
         self.inner.shutdown(Removal::RemoveLayers);
@@ -289,16 +317,20 @@ where
                 Removal::KeepLayers => self.map.get(&type_id),
             };
 
-            let Some(Entry {
-                shutdown: Some(on_shutdown),
-                ..
-            }) = entry.as_deref()
+            let Some(entry) = entry.as_deref()
             else
             {
                 continue;
             };
 
-            on_shutdown();
+            entry.threads.stop();
+
+            if let Some(on_shutdown) = &entry.shutdown
+            {
+                on_shutdown();
+            }
+
+            entry.threads.join();
         }
     }
 
@@ -336,13 +368,29 @@ where
 }
 
 
+/// Spawns `f` with the `Layer<T>` stored in `layer` on a thread of `threads`.
+fn spawn_in_entry<T, F>(layer: &(dyn Any + Send + Sync), threads: &ThreadSet, f: F) -> bool
+where
+    T: Send + Sync + 'static,
+    F: FnOnce(&Layer<T>) + Send + 'static,
+{
+    let layer = layer
+        .downcast_ref::<Layer<T>>()
+        .expect("registry entry does not match the type it is stored under")
+        .clone();
+
+    threads.spawn(thread_name::<T>(), move || f(&layer))
+}
+
+
 /// Type erased access to the layers of a registry.
 trait Lookup: Send + Sync
 {
-    /// Calls `f` with the `Layer<T>` stored under `type_id`, if there is one.
+    /// Calls `f` with the `Layer<T>` stored under `type_id` and its threads, if there is one.
     ///
     /// Returns `false` if the registry was dropped.
-    fn with_layer(&self, type_id: TypeId, f: &mut dyn FnMut(&dyn Any)) -> bool;
+    fn with_layer(&self, type_id: TypeId, f: &mut dyn FnMut(&(dyn Any + Send + Sync), &ThreadSet))
+    -> bool;
 
     fn is_alive(&self) -> bool;
 }
@@ -354,7 +402,8 @@ where
     Err: 'static,
     Res: 'static,
 {
-    fn with_layer(&self, type_id: TypeId, f: &mut dyn FnMut(&dyn Any)) -> bool
+    fn with_layer(&self, type_id: TypeId, f: &mut dyn FnMut(&(dyn Any + Send + Sync), &ThreadSet))
+    -> bool
     {
         let Some(inner) = self.upgrade()
         else
@@ -364,7 +413,7 @@ where
 
         if let Some(entry) = inner.map.get(&type_id)
         {
-            f(&*entry.layer);
+            f(&*entry.layer, &entry.threads);
         }
 
         true
@@ -456,6 +505,53 @@ impl RegistryRef
         self.get::<T>().is_some()
     }
 
+    /// Calls `f` with the layer of type `T` on a new thread, which is joined when `T` shuts down.
+    ///
+    /// Returns `false` and does not call `f` if the registry was dropped, does not contain `T` or
+    /// `T` already shuts down. [`Threads<T>`] does the same without naming `T` on every call.
+    ///
+    /// [`Threads<T>`]: crate::thread::Threads
+    pub fn spawn<T, F>(&self, f: F) -> bool
+    where
+        T: Send + Sync + 'static,
+        F: FnOnce(&Layer<T>) + Send + 'static,
+    {
+        let Some(registry) = &self.registry
+        else
+        {
+            return false;
+        };
+
+        let mut f = Some(f);
+        let mut spawned = false;
+
+        registry.with_layer(TypeId::of::<T>(), &mut |layer, threads| {
+            if let Some(f) = f.take()
+            {
+                spawned = spawn_in_entry(layer, threads, f);
+            }
+        });
+
+        spawned
+    }
+
+    /// Returns `true` once the layer of type `T` shuts down, or if it is not in the registry.
+    pub fn is_stopping<T: 'static>(&self) -> bool
+    {
+        let Some(registry) = &self.registry
+        else
+        {
+            return true;
+        };
+
+        let mut stopping = true;
+        registry.with_layer(TypeId::of::<T>(), &mut |_, threads| {
+            stopping = threads.is_stopping();
+        });
+
+        stopping
+    }
+
     /// Returns `false` once the registry was dropped.
     pub fn is_alive(&self) -> bool
     {
@@ -473,7 +569,7 @@ impl RegistryRef
             return false;
         };
 
-        registry.with_layer(TypeId::of::<T>(), &mut |layer| {
+        registry.with_layer(TypeId::of::<T>(), &mut |layer, _| {
             let layer = layer
                 .downcast_ref::<Layer<T>>()
                 .expect("registry entry does not match the type it is stored under");

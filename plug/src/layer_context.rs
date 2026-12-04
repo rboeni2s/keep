@@ -1,6 +1,6 @@
 use crate::{
     dispatch::{DispatchFn, NoDispatch},
-    registry::Registry,
+    registry::{Layer, Registry},
 };
 use keep::prelude::Guard;
 use std::any::{TypeId, type_name};
@@ -77,7 +77,27 @@ pub trait ConstructLayer<E = NoDispatch, Err = (), Res = ()>:
         None
     }
 
+    /// Runs after the [`RegistryBuilder`] constructed all layers, in dependency order.
+    ///
+    /// Unlike `construct`, the layer is already in the registry, so `me` can be cloned into
+    /// threads and other layers can be looked up.
+    ///
+    /// [`RegistryBuilder`]: crate::builder::RegistryBuilder
+    fn on_start(_me: &Layer<Self>) {}
+
+    /// Returns the function that runs on a thread of the layer after `on_start`.
+    ///
+    /// The thread is joined when the layer shuts down, see [`Threads`].
+    ///
+    /// [`Threads`]: crate::thread::Threads
+    fn runner() -> Option<fn(&Layer<Self>)>
+    {
+        None
+    }
+
     /// Runs when the registry shuts down, after all layers depending on this layer shut down.
+    ///
+    /// The threads of the layer are joined after this hook.
     fn on_shutdown(&self) {}
 }
 
@@ -108,6 +128,7 @@ pub struct LayerInfo<E = NoDispatch, Err = (), Res = ()>
     /// Evaluated lazily, because evaluating it eagerly recurses forever on dependency cycles.
     deps: fn() -> Vec<Self>,
     constructor: Guard<ConstructorFn<E, Err, Res>>,
+    start: fn(&Registry<E, Err, Res>),
 }
 
 
@@ -120,6 +141,7 @@ impl<E, Err, Res> Clone for LayerInfo<E, Err, Res>
             name: self.name,
             deps: self.deps,
             constructor: self.constructor.clone(),
+            start: self.start,
         }
     }
 }
@@ -147,12 +169,35 @@ where
             name: type_name::<T>(),
             deps: T::deps,
             constructor: Guard::new(constructor),
+            start: start_layer::<T, E, Err, Res>,
         }
     }
 
     pub(crate) fn insert_into_reg(&self, reg: &Registry<E, Err, Res>)
     {
         (self.constructor)(reg);
+    }
+
+    pub(crate) fn start(&self, reg: &Registry<E, Err, Res>)
+    {
+        (self.start)(reg);
+    }
+}
+
+
+fn start_layer<T, E, Err, Res>(reg: &Registry<E, Err, Res>)
+where
+    T: ConstructLayer<E, Err, Res>,
+    E: 'static,
+    Err: 'static,
+    Res: 'static,
+{
+    let me = reg.require::<T>();
+    T::on_start(&me);
+
+    if let Some(run) = T::runner()
+    {
+        reg.spawn::<T, _>(run);
     }
 }
 

@@ -1,22 +1,13 @@
+use crate::{service::ServiceEvent, window::WindowEvent};
+use plug::prelude::*;
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
-
-use crate::service::{REGISTRY, ServiceEvent};
-use crate::window::WindowEvent;
-use anyhow::Context;
-use keep::Keep;
-use plug::prelude::*;
-use plugmap::RingBuffer;
 use winit::event_loop::EventLoopProxy;
 
 
-type TaskFn = Box<dyn Fn(&Registry<ServiceEvent>, f32) + 'static>;
-
-
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy)]
 pub enum ApplicationEvent
 {
@@ -26,100 +17,73 @@ pub enum ApplicationEvent
 }
 
 
-#[service]
-pub struct Application<ServiceEvent>
+/// Runs the main loop, which ticks the window and all services.
+#[layer]
+pub struct Application
 {
-    #[event(WindowEvent)]
     window_events: EventSubscriber<WindowEvent>,
-
-    #[value = Keep::new(None)]
+    app_events: Layer<EventEmitter<ApplicationEvent>>,
     window_loop_proxy: Keep<Option<EventLoopProxy<ApplicationEvent>>>,
-
-    #[layer]
-    app_event_emitter: EventEmitter<ApplicationEvent>,
-
-    #[value = AtomicBool::new(false)]
     should_quit: AtomicBool,
-
-    #[value = RingBuffer::with_hint(128)]
-    // This cannot be a ring buffer but needs to be some kind of concurrent vector
-    tasks: RingBuffer<TaskFn>,
 }
 
 
 impl Application
 {
-    pub fn run_application(&self) -> anyhow::Result<()>
+    const FRAME_TIME: Duration = Duration::from_millis(16);
+
+    /// Runs the main loop until [`Application::exit`] is called.
+    ///
+    /// Every frame dispatches [`ServiceEvent::Tick`] to the services of `reg`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window event loop was closed.
+    pub fn run(&self, reg: &Registry<ServiceEvent>) -> anyhow::Result<()>
     {
-        let reg = REGISTRY.get().context("Failed to fetch global registry")?;
         let mut delta = 0.0;
 
-        self.app_event_emitter.emit(ApplicationEvent::Start);
+        self.app_events.emit(ApplicationEvent::Start);
 
-        loop
+        while !self.should_quit.load(Ordering::Acquire)
         {
             let frame_start = Instant::now();
 
-            if self.should_quit.load(Ordering::Acquire)
+            if let Some(proxy) = &*self.window_loop_proxy.read()
             {
-                break;
+                proxy.send_event(ApplicationEvent::TickWindow)?;
             }
 
-            if let Some(w) = &*self.window_loop_proxy.read()
+            for event in self.window_events.drain()
             {
-                w.send_event(ApplicationEvent::TickWindow)?;
-            }
-
-            while let Some(window_event) = self.window_events.pop()
-            {
-                if let WindowEvent::Close = &*window_event
+                match *event
                 {
-                    self.exit()
+                    WindowEvent::Close => self.exit(),
+                    WindowEvent::Resize(..) | WindowEvent::Redraw => (),
                 }
             }
 
-            // Run all main loop tasks...
-            for task in self.tasks.snapshot().as_ref()
-            {
-                task(reg, delta);
-            }
+            reg.dispatch(&ServiceEvent::Tick { delta });
 
-            // Sleep to meet 60fps target
-            let sleep_time = Duration::from_millis(16).saturating_sub(frame_start.elapsed());
-            if !sleep_time.is_zero()
-            {
-                thread::sleep(sleep_time)
-            }
-
+            thread::sleep(Self::FRAME_TIME.saturating_sub(frame_start.elapsed()));
             delta = frame_start.elapsed().as_secs_f32();
         }
 
         Ok(())
     }
 
+    /// Sets the proxy used to tick the window event loop.
     pub fn set_window_proxy(&self, proxy: EventLoopProxy<ApplicationEvent>)
     {
         self.window_loop_proxy.write(Some(proxy));
     }
 
-    /// Exits the application, respecting only the first call to exit.
+    /// Stops the main loop. Only the first call emits [`ApplicationEvent::Close`].
     pub fn exit(&self)
     {
-        if let Ok(false) =
-            self.should_quit
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+        if !self.should_quit.swap(true, Ordering::AcqRel)
         {
-            self.app_event_emitter.emit(ApplicationEvent::Close);
+            self.app_events.emit(ApplicationEvent::Close);
         }
     }
-
-    /// Adds a task to be executed repeatedly in the main-loop
-    pub fn add_task(&self, task: impl Fn(&Registry<ServiceEvent>, f32) + 'static)
-    {
-        let boxed: TaskFn = Box::new(task);
-        self.tasks.push(boxed);
-    }
 }
-
-
-impl SimpleDispatch<ServiceEvent> for Application {}

@@ -1,27 +1,12 @@
-use crate::{
-    service::ServiceEvent,
-    service::application::{Application, ApplicationEvent},
-};
+use crate::service::{ServiceEvent, application::ApplicationEvent};
 use plug::prelude::*;
 
 
-#[service]
-pub struct Watcher<ServiceEvent>
+/// Watches the shader files for changes. Not implemented yet.
+#[layer(dispatch = ServiceEvent)]
+pub struct Watcher
 {
-    #[layer]
-    app: Application,
-
-    #[event(ApplicationEvent)]
     app_events: EventSubscriber<ApplicationEvent>,
-}
-
-
-impl Watcher
-{
-    fn tick(_reg: &Registry<ServiceEvent>, _delta: f32)
-    {
-        // info!("i am being ticked...");
-    }
 }
 
 
@@ -29,10 +14,9 @@ impl SimpleDispatch<ServiceEvent> for Watcher
 {
     fn simple_dispatch(&self, event: &ServiceEvent)
     {
-        #[allow(irrefutable_let_patterns)]
-        if let ServiceEvent::Init = event
+        match event
         {
-            self.app.add_task(Self::tick);
+            ServiceEvent::Tick { .. } => for _event in self.app_events.drain() {},
         }
     }
 }

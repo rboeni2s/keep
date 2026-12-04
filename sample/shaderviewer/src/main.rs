@@ -2,14 +2,18 @@
 extern crate log;
 
 use plug::prelude::*;
-use shaderviewer::service::application::{Application, ApplicationEvent};
-use shaderviewer::service::camera::Camera;
-use shaderviewer::service::file_watcher::Watcher;
-use shaderviewer::service::renderer::Renderer;
-use shaderviewer::service::{REGISTRY, ServiceEvent};
-use shaderviewer::window::{InputEvent, WindowEvent, WindowHandler};
+use shaderviewer::{
+    service::{
+        ServiceEvent,
+        application::{Application, ApplicationEvent},
+        camera::Camera,
+        file_watcher::Watcher,
+        renderer::Renderer,
+    },
+    window::WindowHandler,
+};
 use std::thread;
-use winit::event_loop::{ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{ControlFlow, EventLoop};
 
 
 fn main()
@@ -23,88 +27,53 @@ fn main()
 
 fn run() -> anyhow::Result<()>
 {
-    // Init logger
     if let Err(e) = plug::logger::init()
     {
         eprintln!("Failed to initialize logger: {e}");
     }
 
-    // Build the registry
-    let reg: Registry<ServiceEvent> = build_reg!(Application, Watcher, Renderer, Camera);
+    let reg = registry![<ServiceEvent> Application, Watcher, Renderer, Camera];
+    let app = reg.require::<Application>();
 
-    // Share the registry globally
-    let reg = REGISTRY.get_or_init(move || reg);
+    let mut window_handler = WindowHandler::new(reg.require(), reg.require(), reg.require());
 
-    // Create the window handler
-    let window_event_emitter = reg.get_unchecked::<EventEmitter<WindowEvent>>();
-    let input_event_emitter = reg.get_unchecked::<EventEmitter<InputEvent>>();
-    let mut window_handler = WindowHandler::new(window_event_emitter, input_event_emitter);
-
-    // Create the event loop
     let event_loop: EventLoop<ApplicationEvent> = EventLoop::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    app.set_window_proxy(event_loop.create_proxy());
 
-    // Transfer a event loop proxy to the application
-    reg.get_unchecked::<Application>()
-        .set_window_proxy(event_loop.create_proxy());
-
-    // Set Ctrl-C handler
     let proxy = event_loop.create_proxy();
+    let ctrlc_app = app.clone();
     if let Err(e) = ctrlc::set_handler(move || {
-        let proxy = proxy.clone();
-        ctrlc_handler(proxy);
+        let _ = proxy.send_event(ApplicationEvent::Close);
+        ctrlc_app.exit();
     })
     {
         error!("Failed to set Ctrl-C handler: {e}");
     }
 
-    // Start the application on a different thread;
     let proxy = event_loop.create_proxy();
+    let app_reg = reg.clone();
     let application_thread = thread::spawn(move || {
         info!("Starting Application Thread");
-        reg.dispatch(&ServiceEvent::Init);
-        let result = reg.get_unchecked::<Application>().run_application();
+        let result = app.run(&app_reg);
         let _ = proxy.send_event(ApplicationEvent::Close);
         info!("Exiting Application Thread");
         result
     });
 
-    // Backup event-loop proxy
-    let proxy = event_loop.create_proxy();
-
-    // Run the window event loop
     info!("Starting Window Thread");
     let _ = event_loop.run_app(&mut window_handler);
     info!("Exiting Window Thread");
 
-    // Wait for the application to exit and handle any errors
+    // The window may close first, e.g. if the renderer failed, so the application has to stop too.
+    reg.require::<Application>().exit();
+
     match application_thread.join()
     {
-        Ok(Err(e)) =>
-        {
-            error!("Fatal Application Error: {e}");
-            let _ = proxy.send_event(ApplicationEvent::Close);
-        }
-
-        Err(e) =>
-        {
-            error!("Fatal Application Error: {e:?}");
-            let _ = proxy.send_event(ApplicationEvent::Close);
-        }
-
-        _ => (),
+        Ok(Ok(())) => (),
+        Ok(Err(e)) => error!("Fatal Application Error: {e}"),
+        Err(e) => error!("Fatal Application Error: {e:?}"),
     }
 
     Ok(())
-}
-
-
-/// Terminate the application and window threads
-fn ctrlc_handler(proxy: EventLoopProxy<ApplicationEvent>)
-{
-    let _ = proxy.send_event(ApplicationEvent::Close);
-
-    REGISTRY
-        .get()
-        .inspect(|r| _ = r.get::<Application>().inspect(|a| a.exit()));
 }

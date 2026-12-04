@@ -17,6 +17,8 @@ struct LayerArgs
     error: Option<syn::Type>,
     response: Option<syn::Type>,
     init: Option<syn::ExprPath>,
+    start: Option<syn::ExprPath>,
+    spawn: Option<syn::ExprPath>,
     shutdown: Option<syn::ExprPath>,
 }
 
@@ -53,12 +55,14 @@ impl Parse for LayerArgs
                 "error" => args.error.replace(input.parse()?).is_some(),
                 "response" => args.response.replace(input.parse()?).is_some(),
                 "init" => args.init.replace(input.parse()?).is_some(),
+                "start" => args.start.replace(input.parse()?).is_some(),
+                "spawn" => args.spawn.replace(input.parse()?).is_some(),
                 "shutdown" => args.shutdown.replace(input.parse()?).is_some(),
                 _ =>
                 {
                     return Err(syn::Error::new(
                         key.span(),
-                        "unknown argument, expected one of `dispatch`, `error`, `response`, `init`, `shutdown`",
+                        "unknown argument, expected one of `dispatch`, `error`, `response`, `init`, `start`, `spawn`, `shutdown`",
                     ));
                 }
             };
@@ -100,6 +104,9 @@ enum Role
         capacity: Option<syn::Expr>,
     },
     Registry,
+    Threads,
+    Provided(syn::Type),
+    ProvidedLayer(syn::Type),
     Value(syn::Expr),
     Default,
 }
@@ -148,6 +155,7 @@ fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField
 {
     let mut value = None;
     let mut event = None;
+    let mut provided = None;
     let mut error = None;
 
     field.attrs.retain(|attr| {
@@ -183,6 +191,21 @@ fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField
             })
             .map(|()| event = Some((attr.span(), capacity)))
         }
+        else if path.is_ident("provided")
+        {
+            match &attr.meta
+            {
+                syn::Meta::Path(_) =>
+                {
+                    provided = Some(attr.span());
+                    Ok(())
+                }
+                syn::Meta::NameValue(_) | syn::Meta::List(_) =>
+                {
+                    Err(syn::Error::new(attr.span(), "expected `#[provided]`"))
+                }
+            }
+        }
         else if path.is_ident("layer")
         {
             Err(syn::Error::new(
@@ -213,6 +236,25 @@ fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField
     if let Some(error) = error
     {
         return Err(error);
+    }
+
+    if let Some(span) = provided
+    {
+        if value.is_some() || event.is_some()
+        {
+            return Err(syn::Error::new(
+                span,
+                "`#[provided]` can not be combined with `#[value]` or `#[event]`",
+            ));
+        }
+
+        let role = match generic_arg_of(&field.ty, "Layer")
+        {
+            Some(ty) => Role::ProvidedLayer(ty.clone()),
+            None => Role::Provided(field.ty.clone()),
+        };
+
+        return Ok(field_with_role(index, field, role));
     }
 
     let is_registry_ref = match &field.ty
@@ -261,6 +303,10 @@ fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField
             {
                 Role::Registry
             }
+            else if generic_arg_of(&field.ty, "Threads").is_some()
+            {
+                Role::Threads
+            }
             else if let Some(dependency) = generic_arg_of(&field.ty, "Layer")
             {
                 Role::Dependency(dependency.clone())
@@ -272,6 +318,12 @@ fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField
         }
     };
 
+    Ok(field_with_role(index, field, role))
+}
+
+
+fn field_with_role(index: usize, field: &syn::Field, role: Role) -> LayerField
+{
     let (member, binding) = match &field.ident
     {
         Some(ident) => (syn::Member::Named(ident.clone()), ident.clone()),
@@ -284,11 +336,11 @@ fn analyze_field(index: usize, field: &mut syn::Field) -> syn::Result<LayerField
         }
     };
 
-    Ok(LayerField {
+    LayerField {
         member,
         binding,
         role,
-    })
+    }
 }
 
 
@@ -300,6 +352,8 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
         error,
         response,
         init,
+        start,
+        spawn,
         shutdown,
     } = args;
 
@@ -390,6 +444,20 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
             }
 
             Role::Registry => early_bindings.push(quote! { let #binding = reg.downgrade(); }),
+            Role::Threads =>
+            {
+                early_bindings.push(quote! { let #binding = #p::Threads::new(reg.downgrade()); })
+            }
+            Role::ProvidedLayer(ty) =>
+            {
+                early_bindings.push(quote! { let #binding = #p::provided::<#ty, _, _, _>(reg); })
+            }
+            Role::Provided(ty) =>
+            {
+                early_bindings.push(quote! {
+                    let #binding = <#ty as ::std::clone::Clone>::clone(&*#p::provided::<#ty, _, _, _>(reg));
+                })
+            }
             Role::Value(expr) => late_bindings.push(quote! { let #binding = #expr; }),
             Role::Default => late_bindings.push(quote! { let #binding = #p::Default::default(); }),
         }
@@ -428,11 +496,41 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
         }
     });
 
-    let on_shutdown = shutdown.as_ref().map(|shutdown| {
+    let on_start = start.as_ref().map(|start| {
+        quote! {
+            fn on_start(me: &#p::Layer<Self>)
+            {
+                #start(me)
+            }
+        }
+    });
+
+    let runner = spawn.as_ref().map(|spawn| {
+        quote! {
+            fn runner() -> ::std::option::Option<fn(&#p::Layer<Self>)>
+            {
+                ::std::option::Option::Some(|me: &#p::Layer<Self>| #spawn(me))
+            }
+        }
+    });
+
+    // Closing the subscribers ends threads waiting in `recv`, so the registry can join them.
+    let mut closes = Vec::new();
+    for LayerField { member, role, .. } in &fields
+    {
+        if let Role::Subscription { .. } = role
+        {
+            closes.push(quote! { self.#member.close(); });
+        }
+    }
+
+    let user_shutdown = shutdown.as_ref().map(|shutdown| quote! { #shutdown(self); });
+    let on_shutdown = (!closes.is_empty() || user_shutdown.is_some()).then(|| {
         quote! {
             fn on_shutdown(&self)
             {
-                #shutdown(self)
+                #(#closes)*
+                #user_shutdown
             }
         }
     });
@@ -456,6 +554,8 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
             }
 
             #dispatcher
+            #on_start
+            #runner
             #on_shutdown
         }
     })
@@ -470,6 +570,9 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
 /// * `EventSubscriber<E>`: a subscription to `EventEmitter<E>`. `#[event(capacity = N)]` sets
 ///   the queue size.
 /// * `RegistryRef`: a weak handle to the registry.
+/// * `Threads<Self>`: spawns threads with a handle to the layer, joined when it shuts down.
+/// * `#[provided]`: a value given to `RegistryBuilder::provide`. A `Layer<T>` field gets the
+///   provided `T`, any other field a clone of the provided value of its type.
 /// * `#[value = expr]`: `expr`, which can use `reg`, dependencies, subscriptions and the fields
 ///   declared before it.
 /// * Any other field: `Default::default()`.
@@ -479,17 +582,28 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
 /// * `dispatch = E` makes the layer receive the events of a `Registry<E>` through its
 ///   `Dispatch<E>` implementation. `error = Err` and `response = Res` set the other registry
 ///   types, both default to `()`. Layers without `dispatch` work in any registry.
-/// * `init = path` calls `path(&mut layer)` after construction.
+/// * `init = path` calls `path(&mut layer)` after construction, before the layer is in the
+///   registry.
+/// * `start = path` calls `path(&Layer<Self>)` once the registry is built. `path` can also take
+///   `&self`.
+/// * `spawn = path` calls `path(&Layer<Self>)` on a new thread after `start`. The thread is joined
+///   when the registry shuts down. `path` can also take `&self`.
 /// * `shutdown = path` calls `path(&layer)` when the registry shuts down.
+///
+/// On shutdown, all `EventSubscriber` fields are closed before `shutdown` runs, so loops waiting
+/// in `recv` end.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// #[layer(dispatch = AppEvent, shutdown = Self::stop)]
+/// #[layer(dispatch = AppEvent, spawn = Self::run, shutdown = Self::stop)]
 /// pub struct Users
 /// {
 ///     db: Layer<Db>,
 ///     logins: EventSubscriber<Login>,
+///     threads: Threads<Self>,
+///     #[provided]
+///     config: Config,
 ///     #[value = Cache::for_db(&db)]
 ///     cache: Cache,
 ///     count: AtomicUsize,

@@ -17,9 +17,13 @@ struct Pending<E, Err, Res>
 }
 
 
+type ProvideFn<E, Err, Res> = Box<dyn FnOnce(&Registry<E, Err, Res>)>;
+
+
 /// Builds a [`Registry`] from layers and all of their dependencies.
 ///
-/// Every layer is constructed exactly once, after all of its dependencies.
+/// Every layer is constructed exactly once, after all of its dependencies. Once all layers are
+/// constructed, their `on_start` hooks run and their `spawn` threads start, in the same order.
 /// Created by [`Registry::builder`].
 ///
 /// # Examples
@@ -41,6 +45,7 @@ struct Pending<E, Err, Res>
 /// ```
 pub struct RegistryBuilder<E = NoDispatch, Err = (), Res = ()>
 {
+    provided: Vec<ProvideFn<E, Err, Res>>,
     layers: Vec<Pending<E, Err, Res>>,
     collected: HashSet<TypeId>,
 }
@@ -56,9 +61,56 @@ where
     pub fn new() -> Self
     {
         RegistryBuilder {
+            provided: Vec::new(),
             layers: Vec::new(),
             collected: HashSet::new(),
         }
+    }
+
+    /// Inserts `value` before any layer is constructed.
+    ///
+    /// Provides values that are created outside of the registry, like handles to the UI. Layers
+    /// receive them through fields marked with `#[provided]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use plug::prelude::*;
+    ///
+    /// struct Config
+    /// {
+    ///     name: &'static str,
+    /// }
+    ///
+    /// #[layer]
+    /// struct Greeter
+    /// {
+    ///     #[provided]
+    ///     config: Layer<Config>,
+    ///     #[provided]
+    ///     greeting: String,
+    /// }
+    ///
+    /// let reg: Registry = Registry::builder()
+    ///     .provide(Config { name: "Gwen" })
+    ///     .provide(String::from("Hello"))
+    ///     .with::<Greeter>()
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// let greeter = reg.require::<Greeter>();
+    /// assert_eq!("Gwen", greeter.config.name);
+    /// assert_eq!("Hello", greeter.greeting);
+    /// ```
+    pub fn provide<T>(mut self, value: T) -> Self
+    where
+        T: Send + Sync + 'static,
+    {
+        self.provided.push(Box::new(move |reg| {
+            reg.insert(value);
+        }));
+
+        self
     }
 
     /// Adds the layer `L` and its dependencies.
@@ -109,6 +161,12 @@ where
     {
         let reg = Registry::new();
         let mut pending = self.layers;
+        let mut constructed = Vec::new();
+
+        for provide in self.provided
+        {
+            provide(&reg);
+        }
 
         while !pending.is_empty()
         {
@@ -128,6 +186,12 @@ where
             }
 
             layer.insert_into_reg(&reg);
+            constructed.push(layer);
+        }
+
+        for layer in &constructed
+        {
+            layer.start(&reg);
         }
 
         Ok(reg)

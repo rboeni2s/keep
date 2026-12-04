@@ -73,6 +73,8 @@ The type of a field in a `#[layer]` struct determines what it is initialized wit
 | `Layer<T>` | the layer `T`, which becomes a dependency |
 | `EventSubscriber<E>` | a subscription to the `EventEmitter<E>` layer, `#[event(capacity = N)]` sets the queue size |
 | `RegistryRef` | a weak handle to the registry, to look up other layers at runtime |
+| `Threads<Self>` | spawns threads with a handle to the layer, joined when the layer shuts down |
+| `#[provided]` | a value passed to `RegistryBuilder::provide`, e.g. a handle to the UI |
 | `#[value = expr]` | `expr`, which can use `reg`, dependencies and the fields declared before it |
 | anything else | `Default::default()` |
 
@@ -80,8 +82,11 @@ Arguments of `#[layer(..)]`:
 
 - `dispatch = E` makes the layer receive the events of a `Registry<E>` through its `Dispatch<E>`
   implementation. `error = Err` and `response = Res` set the other registry types.
-- `init = Self::start` runs after construction.
-- `shutdown = Self::stop` runs when the registry shuts down, in reverse dependency order.
+- `init = Self::setup` runs after construction, before the layer is in the registry.
+- `start = Self::start` runs once the registry is built, with a `&Layer<Self>`.
+- `spawn = Self::run` runs on a thread of the layer after `start`.
+- `shutdown = Self::stop` runs when the registry shuts down, in reverse dependency order. The
+  `EventSubscriber` fields of the layer are closed before and its threads joined after it.
 
 Without the macros, layers implement `ConstructLayer` and registries are built with
 `Registry::builder().with::<Users>().build()`, which returns an error on dependency cycles

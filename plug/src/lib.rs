@@ -63,10 +63,52 @@
 //!
 //! # Lifecycle
 //!
-//! `#[layer(init = path)]` calls `path(&mut layer)` after construction, `#[layer(shutdown = path)]`
-//! calls `path(&layer)` when the registry shuts down. That happens when the last handle to the
-//! registry is dropped or on [`Registry::shutdown`]. Layers shut down in reverse dependency order,
-//! so the dependencies of a layer still run in its shutdown hook.
+//! * `#[layer(init = path)]` calls `path(&mut layer)` right after construction, before the layer
+//!   is in the registry.
+//! * `#[layer(start = path)]` calls `path(&Layer<Self>)` once the registry is built, so the layer
+//!   can already be cloned into threads and look up other layers.
+//! * `#[layer(spawn = path)]` runs `path(&Layer<Self>)` on a thread of the layer after `start`.
+//! * `#[layer(shutdown = path)]` calls `path(&layer)` when the registry shuts down. That happens
+//!   when the last handle to the registry is dropped or on [`Registry::shutdown`].
+//!
+//! Layers shut down in reverse dependency order, so the dependencies of a layer still run in its
+//! shutdown hook. A layer shuts down in three steps: its [`Threads`](prelude::Threads) start to
+//! report `is_stopping`, its `EventSubscriber` fields are closed and its shutdown hook runs, and
+//! finally its threads are joined.
+//!
+//! ```
+//! use plug::prelude::*;
+//!
+//! struct Job(u32);
+//!
+//! #[layer(spawn = Self::run)]
+//! struct Worker
+//! {
+//!     jobs: EventSubscriber<Job>,
+//!     threads: Threads<Self>,
+//! }
+//!
+//! impl Worker
+//! {
+//!     fn run(&self)
+//!     {
+//!         // Ends once the registry shuts down and closes `jobs`.
+//!         while let Some(job) = self.jobs.recv()
+//!         {
+//!             let n = job.0;
+//!             self.threads.spawn(move |me| println!("{n} on its own thread"));
+//!         }
+//!     }
+//! }
+//!
+//! let reg = registry![Worker];
+//! reg.require::<EventEmitter<Job>>().emit(Job(39));
+//! reg.shutdown();
+//! ```
+//!
+//! Values created outside of the registry, like handles to the UI, are passed to
+//! [`RegistryBuilder::provide`](prelude::RegistryBuilder::provide) and received by fields marked
+//! with `#[provided]`.
 //!
 //! ```
 //! use plug::prelude::*;
@@ -230,6 +272,8 @@ pub mod event;
 pub mod layer_context;
 /// Stores the layers.
 pub mod registry;
+/// Runs threads of layers.
+pub mod thread;
 
 #[cfg(feature = "logger")]
 pub mod logger;
@@ -254,7 +298,9 @@ pub mod prelude
     pub use crate::dispatch::{Dispatch, DispatchFn, NoDispatch, SimpleDispatch};
     pub use crate::event::{EventEmitter, EventSubscriber};
     pub use crate::layer_context::{ConstructLayer, ConstructLayerEx, LayerInfo};
+    pub use crate::forward;
     pub use crate::registry::{Layer, Registry, RegistryRef};
+    pub use crate::thread::Threads;
     pub use keep::prelude::{Guard, Keep, WeakGuard};
     pub use plugmap::PlugMap;
 
@@ -272,8 +318,26 @@ pub mod __private
         event::{EventEmitter, EventSubscriber},
         layer_context::{ConstructLayer, ConstructLayerEx, LayerInfo},
         registry::{Layer, Registry},
+        thread::Threads,
     };
     pub use std::{default::Default, panic, vec::Vec};
+
+    /// Returns the value provided with `RegistryBuilder::provide`, for `#[provided]` fields.
+    pub fn provided<T: 'static, E: 'static, Err: 'static, Res: 'static>(
+        reg: &Registry<E, Err, Res>,
+    ) -> Layer<T>
+    {
+        let Some(value) = reg.get::<T>()
+        else
+        {
+            panic!(
+                "`{}` is not provided, add it with `RegistryBuilder::provide`",
+                std::any::type_name::<T>()
+            );
+        };
+
+        value
+    }
 }
 
 

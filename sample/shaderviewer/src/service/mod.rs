@@ -1,22 +1,16 @@
-use plug::prelude::Registry;
-use std::sync::OnceLock;
-
-
 pub mod application;
 pub mod camera;
 pub mod file_watcher;
 pub mod renderer;
 
 
-pub static REGISTRY: OnceLock<Registry<ServiceEvent>> = OnceLock::new();
-
-
-#[non_exhaustive]
-#[derive(Debug, Copy, Clone)]
+/// The events the application dispatches to the services.
+#[derive(Debug, Clone, Copy)]
 pub enum ServiceEvent
 {
-    Init,
+    /// Sent once per frame, `delta` is the duration of the last frame in seconds.
+    Tick
+    {
+        delta: f32
+    },
 }
-
-
-impl<T> plug::prelude::SimpleDispatch<ServiceEvent> for plug::prelude::EventEmitter<T> {}

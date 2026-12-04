@@ -70,6 +70,11 @@ impl<E> Queue<E>
 
         let event = loop
         {
+            if self.is_closed()
+            {
+                break None;
+            }
+
             if let Some(event) = self.events.pop()
             {
                 break Some(event);
@@ -288,12 +293,18 @@ impl<E> EventSubscriber<E>
     /// Takes the oldest queued event, or returns `None` if no event is queued.
     pub fn pop(&self) -> Option<Guard<E>>
     {
+        if self.queue.is_closed()
+        {
+            return None;
+        }
+
         self.queue.events.pop()
     }
 
     /// Waits for an event and takes it.
     ///
-    /// Returns `None` once the emitter was dropped and all queued events were taken.
+    /// Returns `None` once the emitter was dropped and all queued events were taken, or once the
+    /// subscriber was closed.
     ///
     /// # Examples
     ///
@@ -327,7 +338,40 @@ impl<E> EventSubscriber<E>
         std::iter::from_fn(|| self.pop())
     }
 
-    /// Returns `false` once the emitter was dropped. Queued events can still be taken.
+    /// Unsubscribes, drops all queued events and wakes all threads waiting in `recv`.
+    ///
+    /// Afterwards `recv` returns `None` without waiting. The `layer` macro closes the subscribers
+    /// of a layer when the registry shuts down, which ends loops like
+    /// `while let Some(event) = self.events.recv()` on other threads.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use plug::prelude::*;
+    ///
+    /// let emitter = EventEmitter::<u32>::new();
+    /// let subscriber = emitter.subscribe();
+    ///
+    /// subscriber.close();
+    /// emitter.emit(39);
+    ///
+    /// assert_eq!(None, subscriber.recv());
+    /// assert!(!subscriber.is_connected());
+    /// ```
+    pub fn close(&self)
+    {
+        self.queue.closed.store(true, Ordering::Release);
+        self.queue.disconnected.store(true, Ordering::Release);
+
+        while self.queue.events.pop().is_some()
+        {}
+
+        self.queue.wake();
+    }
+
+    /// Returns `false` once the emitter was dropped or the subscriber was closed.
+    ///
+    /// Queued events can still be taken if the emitter was dropped.
     pub fn is_connected(&self) -> bool
     {
         !self.queue.disconnected.load(Ordering::Acquire)
@@ -382,4 +426,45 @@ where
     {
         Self::new()
     }
+}
+
+
+/// Creates a closure that emits an event through an emitter, e.g. to forward UI callbacks.
+///
+/// `forward!(emitter, |args| event)` clones `emitter`, a `Layer<EventEmitter<E>>`, into a
+/// closure that takes `args` and emits `event`. Any number of arguments works.
+///
+/// # Examples
+///
+/// ```
+/// use plug::prelude::*;
+///
+/// enum Click
+/// {
+///     At(i32, i32),
+///     Reset,
+/// }
+///
+/// let emitter: Layer<EventEmitter<Click>> = Layer::new(EventEmitter::new());
+/// let subscriber = emitter.subscribe();
+///
+/// let on_click = forward!(emitter, |x, y| Click::At(x, y));
+/// let on_reset = forward!(emitter, || Click::Reset);
+///
+/// on_click(3, 9);
+/// on_reset();
+///
+/// assert!(matches!(*subscriber.pop().unwrap(), Click::At(3, 9)));
+/// assert!(matches!(*subscriber.pop().unwrap(), Click::Reset));
+/// ```
+#[macro_export]
+macro_rules! forward {
+    ($emitter:expr, || $event:expr) => {{
+        let emitter = ::std::clone::Clone::clone(&$emitter);
+        move || emitter.emit($event)
+    }};
+    ($emitter:expr, | $($arg:pat_param),* | $event:expr) => {{
+        let emitter = ::std::clone::Clone::clone(&$emitter);
+        move |$($arg),*| emitter.emit($event)
+    }};
 }

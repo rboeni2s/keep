@@ -16,7 +16,11 @@ impl SimpleDispatch<ServiceEvent> for Watcher
     {
         match event
         {
-            ServiceEvent::Tick { .. } => for _event in self.app_events.drain() {},
+            ServiceEvent::Tick { .. } =>
+            {
+                for _event in self.app_events.drain()
+                {}
+            }
         }
     }
 }

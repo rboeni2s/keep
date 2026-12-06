@@ -40,7 +40,10 @@ impl Worker
 {
     fn start(me: &Layer<Self>)
     {
-        let found = me.registry.get::<Self>().is_some_and(|found| found.ptr_eq(me));
+        let found = me
+            .registry
+            .get::<Self>()
+            .is_some_and(|found| found.ptr_eq(me));
         me.started_with_self.store(found, Ordering::Relaxed);
     }
 
@@ -81,7 +84,11 @@ impl Worker
 fn start_runs_after_the_layer_is_in_the_registry()
 {
     let reg = registry![Worker];
-    assert!(reg.require::<Worker>().started_with_self.load(Ordering::Relaxed));
+    assert!(
+        reg.require::<Worker>()
+            .started_with_self
+            .load(Ordering::Relaxed)
+    );
 }
 
 

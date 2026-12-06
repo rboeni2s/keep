@@ -155,7 +155,8 @@ impl ApplicationHandler<ApplicationEvent> for WindowHandler
 
                 if let Some((width, height)) = self.latest_resize_event.take()
                 {
-                    self.window_event_emitter.emit(WindowEvent::Resize(width, height));
+                    self.window_event_emitter
+                        .emit(WindowEvent::Resize(width, height));
                 }
 
                 window.request_redraw();

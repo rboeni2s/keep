@@ -297,8 +297,8 @@ pub mod prelude
     pub use crate::builder::{RegistryBuilder, ResolveError};
     pub use crate::dispatch::{Dispatch, DispatchFn, NoDispatch, SimpleDispatch};
     pub use crate::event::{EventEmitter, EventSubscriber};
-    pub use crate::layer_context::{ConstructLayer, ConstructLayerEx, LayerInfo};
     pub use crate::forward;
+    pub use crate::layer_context::{ConstructLayer, ConstructLayerEx, LayerInfo};
     pub use crate::registry::{Layer, Registry, RegistryRef};
     pub use crate::thread::Threads;
     pub use keep::prelude::{Guard, Keep, WeakGuard};

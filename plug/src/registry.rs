@@ -389,8 +389,11 @@ trait Lookup: Send + Sync
     /// Calls `f` with the `Layer<T>` stored under `type_id` and its threads, if there is one.
     ///
     /// Returns `false` if the registry was dropped.
-    fn with_layer(&self, type_id: TypeId, f: &mut dyn FnMut(&(dyn Any + Send + Sync), &ThreadSet))
-    -> bool;
+    fn with_layer(
+        &self,
+        type_id: TypeId,
+        f: &mut dyn FnMut(&(dyn Any + Send + Sync), &ThreadSet),
+    ) -> bool;
 
     fn is_alive(&self) -> bool;
 }
@@ -402,8 +405,11 @@ where
     Err: 'static,
     Res: 'static,
 {
-    fn with_layer(&self, type_id: TypeId, f: &mut dyn FnMut(&(dyn Any + Send + Sync), &ThreadSet))
-    -> bool
+    fn with_layer(
+        &self,
+        type_id: TypeId,
+        f: &mut dyn FnMut(&(dyn Any + Send + Sync), &ThreadSet),
+    ) -> bool
     {
         let Some(inner) = self.upgrade()
         else

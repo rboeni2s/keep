@@ -524,7 +524,9 @@ fn expand_layer(args: LayerArgs, mut item: syn::ItemStruct)
         }
     }
 
-    let user_shutdown = shutdown.as_ref().map(|shutdown| quote! { #shutdown(self); });
+    let user_shutdown = shutdown
+        .as_ref()
+        .map(|shutdown| quote! { #shutdown(self); });
     let on_shutdown = (!closes.is_empty() || user_shutdown.is_some()).then(|| {
         quote! {
             fn on_shutdown(&self)
